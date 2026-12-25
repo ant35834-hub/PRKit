@@ -15,9 +15,10 @@ from prkit.roles import prepare_diff, safe_lookup
 
 
 def test_redaction_of_secrets_emails_and_home_paths():
-    assert clean_line("token=1234567890abcdef") == "[redacted]"
-    assert clean_line("Error for user@example.org") == "[redacted]"
-    assert clean_line("Authorization: Bearer abcdefghijklmnop") == "[redacted]"
+    assert clean_line("token=1234567890abcdef") == "token=[redacted]"
+    assert clean_line("Error for user@example.org") == "Error for [redacted]"
+    assert "abcdefghijklmnop" not in clean_line("Authorization: Bearer abcdefghijklmnop")
+    assert "[redacted]" in clean_line("Authorization: Bearer abcdefghijklmnop")
     assert clean_line(r"C:\Users\alice\proj\app.py") == r"[home]\proj\app.py"
     assert clean_line("/home/alice/proj/app.py") == "[home]/proj/app.py"
     assert clean_line("/Users/Alice Smith/app.py") == "[home]/app.py"

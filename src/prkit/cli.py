@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from prkit import SCHEMA_VERSION, __version__
+from prkit.audit import AuditEngine, plan_audit_schedule
 from prkit.benchmark import format_benchmark_markdown, run_benchmark
 from prkit.config import (
     RepoEnrollment,
@@ -149,11 +150,75 @@ def _make_engine(data_dir: Path, enrollment: RepoEnrollment) -> ReviewEngine:
         )
     elif enrollment.token_ref:
         token = secrets.resolve(enrollment.token_ref)
-    elif os.environ.get("GITHUB_TOKEN"):
+    elif enrollment.allow_ambient_env_github_token and os.environ.get("GITHUB_TOKEN"):
         token = os.environ["GITHUB_TOKEN"]
     github = GitHubClient(host=enrollment.host, token=token)
     router = ProviderRouter(profiles, secrets=secrets, state=state)
     return ReviewEngine(data_dir=data_dir, profiles=profiles, state=state, router=router, github=github)
+
+
+def _detect_env_provider() -> tuple[str, str, str, str]:
+    """Detect available provider credentials from environment for setup wizard."""
+    candidates = [
+        ("OPENCODE_API_KEY", "opencode_go", "deepseek-v4.1-flash", "env:OPENCODE_API_KEY"),
+        ("OPENROUTER_API_KEY", "openrouter", "deepseek/deepseek-v4.1-flash-1214", "env:OPENROUTER_API_KEY"),
+        ("OPENAI_API_KEY", "openai", "gpt-5.4", "env:OPENAI_API_KEY"),
+        ("ANTHROPIC_API_KEY", "anthropic", "claude-sonnet-4-5", "env:ANTHROPIC_API_KEY"),
+        ("GEMINI_API_KEY", "gemini", "gemini-2.5-pro", "env:GEMINI_API_KEY"),
+    ]
+    for env_var, adapter, model, ref in candidates:
+        if os.environ.get(env_var):
+            return adapter, model, ref, env_var
+    return "openai", "gpt-5.4", "env:OPENAI_API_KEY", ""
+
+
+def _write_registry_atomic(data_dir: Path, content: str) -> None:
+    """Validate registry TOML before atomically replacing registry.toml."""
+    import tomllib
+    from prkit.config import parse_registry
+    parse_registry(tomllib.loads(content))
+    reg_path = data_dir / "registry.toml"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = data_dir / f".registry.{uuid.uuid4().hex[:8]}.tmp"
+    tmp_path.write_text(content, encoding="utf-8", newline="\n")
+    os.replace(tmp_path, reg_path)
+
+
+def _render_registry_toml(entries: list[RepoEnrollment]) -> str:
+    lines = [f"schema = {SCHEMA_VERSION}"]
+    for e in entries:
+        bases = ", ".join(f'"{b}"' for b in e.allowed_bases)
+        lines.extend([
+            "",
+            "[[repos]]",
+            f'host = "{e.host}"',
+            f"installation_id = {e.installation_id}",
+            f"repo_id = {e.repo_id}",
+            f'full_name = "{e.full_name}"',
+            f"enabled = {str(e.enabled).lower()}",
+            f"allowed_bases = [{bases}]",
+            f"external_processing_approved = {str(e.external_processing_approved).lower()}",
+            f"allow_forks = {str(e.allow_forks).lower()}",
+            f"publish_github_summary = {str(e.publish_github_summary).lower()}",
+            f"sandbox_enabled = {str(e.sandbox_enabled).lower()}",
+            f"max_usd_per_pr = {float(e.max_usd_per_pr)}",
+            f"max_tokens_per_pr = {int(e.max_tokens_per_pr)}",
+            f"enrolled_at = {int(e.enrolled_at)}",
+        ])
+        if e.app_id:
+            lines.append(f"app_id = {int(e.app_id)}")
+        if e.app_key_ref:
+            lines.append(f'app_key_ref = "{e.app_key_ref}"')
+        if e.token_ref:
+            lines.append(f'token_ref = "{e.token_ref}"')
+        if e.ci_workflow:
+            lines.append(f'ci_workflow = "{e.ci_workflow}"')
+        if e.required_jobs:
+            jobs = ", ".join(f'"{j}"' for j in e.required_jobs)
+            lines.append(f"required_jobs = [{jobs}]")
+        if e.allow_ambient_env_github_token:
+            lines.append("allow_ambient_env_github_token = true")
+    return "\n".join(lines) + "\n"
 
 
 def _cmd_setup(args: argparse.Namespace, data_dir: Path) -> dict[str, Any]:
@@ -161,26 +226,44 @@ def _cmd_setup(args: argparse.Namespace, data_dir: Path) -> dict[str, Any]:
     profiles_path = data_dir / "profiles.toml"
     registry_path = data_dir / "registry.toml"
     created: list[str] = []
+    detected_env = ""
 
-    if not profiles_path.exists():
-        profiles_path.write_text(render_default_profiles_toml(include_mock=args.demo_profile), encoding="utf-8")
+    if not profiles_path.exists() or getattr(args, "wizard", False) or getattr(args, "provider", ""):
+        if args.demo_profile:
+            content = render_default_profiles_toml(include_mock=True)
+        elif getattr(args, "provider", "") or getattr(args, "wizard", False):
+            adapter, model, key_ref, detected_env = _detect_env_provider()
+            if getattr(args, "provider", ""):
+                adapter = args.provider
+            if getattr(args, "model", ""):
+                model = args.model
+            if getattr(args, "api_key_ref", ""):
+                key_ref = args.api_key_ref
+            effort = getattr(args, "effort", "") or "high"
+            content = (
+                f'effort = "{effort}"\n'
+                "workers = 4\n"
+                "timeout = 420\n"
+                "cooldown = 300\n"
+                "max_tokens = 16384\n"
+                "strict_precision = false\n\n"
+                "[[standard]]\n"
+                f'name = "primary-{adapter}"\n'
+                f'adapter = "{adapter}"\n'
+                f'model = "{model}"\n'
+                f'api_key_ref = "{key_ref}"\n'
+            )
+            if adapter == "opencode_go":
+                content += "thinking = true\n"
+        else:
+            content = render_default_profiles_toml(include_mock=False)
+        profiles_path.write_text(content, encoding="utf-8", newline="\n")
         created.append(str(profiles_path))
 
     if not registry_path.exists():
         registry_path.write_text(
             f"schema = {SCHEMA_VERSION}\n\n"
-            "# Add enrolled repositories explicitly; unknown repos default to disabled.\n"
-            "# [[repos]]\n"
-            '# host = "github.com"\n'
-            "# installation_id = 123456\n"
-            "# repo_id = 987654321\n"
-            '# full_name = "owner/repo"\n'
-            "# enabled = true\n"
-            '# allowed_bases = ["main"]\n'
-            "# external_processing_approved = true\n"
-            "# publish_github_summary = false\n"
-            "# max_usd_per_pr = 2.0\n"
-            '# token_ref = "env:GITHUB_TOKEN"\n',
+            "# Add enrolled repositories explicitly via `prkit repo enroll`; unknown repos default to disabled.\n",
             encoding="utf-8",
         )
         created.append(str(registry_path))
@@ -190,19 +273,30 @@ def _cmd_setup(args: argparse.Namespace, data_dir: Path) -> dict[str, Any]:
         "schema": SCHEMA_VERSION,
         "data_dir": str(data_dir),
         "created": created,
+        "detected_env_key": detected_env,
+        "container_runtime": find_docker_binary() or "",
         "next_steps": [
-            f"Review and edit {profiles_path} with your preferred model adapter and secret reference.",
-            f"Enroll your repository in {registry_path} (explicitly set external_processing_approved = true for cloud models).",
-            "Run `prkit init --dry-run` inside your repository, then `prkit doctor`.",
+            f"Review {profiles_path} (or store keys safely via `prkit secret set <name>`).",
+            "Initialize a repo with `prkit init --audit`, then run `prkit doctor`.",
+            "Run a read-only audit with `prkit audit run --approve-external` or enroll for PRs with `prkit repo enroll`.",
         ],
     }
 
 
+def _make_audit_engine(data_dir: Path) -> AuditEngine:
+    profiles = load_profiles(data_dir)
+    secrets = SecretStore(data_dir)
+    state = StateStore(data_dir / "prkit.sqlite")
+    router = ProviderRouter(profiles, secrets=secrets, state=state)
+    return AuditEngine(data_dir=data_dir, profiles=profiles, state=state, router=router)
+
+
 def _cmd_init(args: argparse.Namespace, repo_dir: Path) -> dict[str, Any]:
     enable_runners = bool(args.runners or args.all)
+    enable_audit = bool(getattr(args, "audit", False) or args.all)
     enable_review = bool(args.review or args.all or not enable_runners)
     base = args.base or _detect_git_default_branch(repo_dir)
-    guides = _discover_existing_docs(repo_dir) if enable_review else None
+    guides = _discover_existing_docs(repo_dir) if (enable_review or enable_audit) else None
 
     suites = None
     pool = ""
@@ -214,7 +308,13 @@ def _cmd_init(args: argparse.Namespace, repo_dir: Path) -> dict[str, Any]:
         ]
 
     manifest_path = repo_dir / ".prkit" / "project.toml"
-    desired_manifest = render_project_manifest_toml(base=base, guides=guides, pool=pool, suites=suites)
+    desired_manifest = render_project_manifest_toml(
+        base=base,
+        guides=guides,
+        pool=pool,
+        suites=suites,
+        include_audit=enable_audit,
+    )
     existing_manifest = manifest_path.read_text(encoding="utf-8") if manifest_path.is_file() else ""
     manifest_diff = "".join(
         difflib.unified_diff(
@@ -343,13 +443,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_setup = sub.add_parser("setup", help="Initialize per-user PRKit configuration and SQLite state")
     p_setup.add_argument("--demo-profile", action="store_true", help="Write a mock demo profile")
+    p_setup.add_argument("--wizard", action="store_true", help="Auto-detect available provider env keys and configure profiles.toml")
+    p_setup.add_argument("--provider", default="", help="Provider adapter (openai, openrouter, anthropic, gemini, opencode_go, openai_compatible, local)")
+    p_setup.add_argument("--model", default="", help="Model identifier")
+    p_setup.add_argument("--api-key-ref", default="", help="Secret ref (env:VAR, store:NAME, file:PATH)")
+    p_setup.add_argument("--effort", default="high", help="Default effort (low, medium, high, max)")
 
     p_init = sub.add_parser("init", help="Initialize .prkit/project.toml in the current repository")
     p_init.add_argument("--dry-run", action="store_true", help="Preview diffs without writing files")
     p_init.add_argument("--review", action="store_true", help="Enable review module (default)")
+    p_init.add_argument("--audit", action="store_true", help="Include [audit] and sample [agents.*] configuration")
     p_init.add_argument("--sandbox", action="store_true", help="Enable optional sandbox metadata")
     p_init.add_argument("--runners", action="store_true", help="Enable optional managed runners module")
-    p_init.add_argument("--all", action="store_true", help="Enable review, sandbox, and runners")
+    p_init.add_argument("--all", action="store_true", help="Enable review, audit, sandbox, and runners")
     p_init.add_argument("--base", default="", help="Override detected default branch")
     p_init.add_argument("--pool", default="", help="Runner pool label when --runners is used")
     p_init.add_argument("--agents-block", action="store_true", help="Add opt-in marked PRKit block to AGENTS.md")
@@ -379,10 +485,55 @@ def build_parser() -> argparse.ArgumentParser:
             rp.add_argument("--finding", required=True)
         if op_name in ("accept", "modify"):
             rp.add_argument("--apply", action="store_true", dest="apply_patch")
+            rp.add_argument("--dry-run", action="store_true", help="Verify patch in isolated index without touching working tree")
         if op_name in ("accept", "modify", "reject", "resolve"):
             rp.add_argument("--reason", default="")
         if op_name == "resolve":
             rp.add_argument("--evidence", default="")
+
+    p_audit = sub.add_parser("audit", help="Run read-only codebase audits, inspect reports, and approve/modify/reject findings")
+    asub = p_audit.add_subparsers(dest="audit_op", required=True)
+
+    a_run = asub.add_parser("run", help="Run a read-only multi-agent codebase audit against a Git commit")
+    a_run.add_argument("--ref", default="HEAD", help="Git ref or commit SHA to audit (default: HEAD)")
+    a_run.add_argument("--agents", default="", help="Comma-separated agent names to run (overrides project manifest)")
+    a_run.add_argument("--paths", default="", help="Comma-separated folder/glob patterns to restrict audit scope")
+    a_run.add_argument("--focus", default="", help="Optional audit focus question or instruction")
+    a_run.add_argument("--date", default="", help="Override audit date (YYYY-MM-DD, defaults to UTC today)")
+    a_run.add_argument("--out", default="", help="Override Markdown report output path")
+    a_run.add_argument("--approve-external", action="store_true", help="Explicitly approve sending redacted excerpts to external models")
+    a_run.add_argument("--sandbox", action="store_true", help="Validate proposed patches/tests in isolated Docker sandbox")
+    a_run.add_argument("--json", action="store_true", dest="as_json")
+
+    a_list = asub.add_parser("list", help="List past audit runs or findings for a specific/latest audit")
+    a_list.add_argument("--audit", default="", help="Audit ID (omit to list recent runs; pass 'latest' for latest findings)")
+    a_list.add_argument("--json", action="store_true", dest="as_json")
+
+    a_report = asub.add_parser("report", help="Print or write the Markdown/JSON report for an audit")
+    a_report.add_argument("--audit", default="", help="Audit ID (defaults to latest audit)")
+    a_report.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    a_report.add_argument("--out", default="", help="Optional path to write report")
+    a_report.add_argument("--json", action="store_true", dest="as_json")
+
+    for op_name in ("show", "accept", "modify", "reject", "resolve"):
+        ap = asub.add_parser(op_name, help=f"{op_name.capitalize()} an audit finding")
+        ap.add_argument("--audit", default="", help="Audit ID (defaults to latest audit)")
+        ap.add_argument("--finding", required=True, help="Finding ID (e.g. A-backend-1)")
+        ap.add_argument("--json", action="store_true", dest="as_json")
+        if op_name in ("accept", "modify"):
+            ap.add_argument("--apply", action="store_true", dest="apply_patch", help="Apply verified patch to working tree")
+            ap.add_argument("--dry-run", action="store_true", help="Verify patch in isolated index without touching working tree")
+            ap.add_argument("--allow-base-branch", action="store_true", help="Allow applying patch on base branch")
+        if op_name in ("accept", "modify", "reject", "resolve"):
+            ap.add_argument("--reason", default="")
+        if op_name == "resolve":
+            ap.add_argument("--evidence", default="")
+
+    a_sched = asub.add_parser("schedule", help="Generate OS-native daily schedule (Windows Task Scheduler / cron)")
+    a_sched.add_argument("--time", default="", help="Daily UTC time in HH:MM format (defaults to [audit].schedule_utc or 02:00)")
+    a_sched.add_argument("--task-name", default="PRKit-Daily-Codebase-Audit")
+    a_sched.add_argument("--sandbox", action="store_true")
+    a_sched.add_argument("--json", action="store_true", dest="as_json")
 
     p_prov = sub.add_parser("provider", help="Inspect configured model routes or run an explicit synthetic probe")
     psub = p_prov.add_subparsers(dest="provider_op", required=True)
@@ -409,6 +560,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_sec = sub.add_parser("secret", help="Manage OS-protected secrets (DPAPI on Windows, mode-0600 on POSIX)")
     secsub = p_sec.add_subparsers(dest="secret_op", required=True)
+    secsub.add_parser("list", help="List stored secret names (never prints values)")
     sec_set = secsub.add_parser("set", help="Store a secret via masked prompt or stdin (never pass secrets as CLI args)")
     sec_set.add_argument("name", help="Secret name referenced as store:<name>")
     sec_set.add_argument("--from-file", default="", help="Read secret contents from a local file (e.g. GitHub App .pem)")
@@ -416,9 +568,10 @@ def build_parser() -> argparse.ArgumentParser:
     sec_del = secsub.add_parser("delete", help="Delete a stored secret")
     sec_del.add_argument("name")
 
-    p_repo = sub.add_parser("repo", help="Enroll or inspect repositories in operator registry.toml")
+    p_repo = sub.add_parser("repo", help="Enroll, list, disable, or remove repositories in operator registry.toml")
     reposub = p_repo.add_subparsers(dest="repo_op", required=True)
-    renroll = reposub.add_parser("enroll", help="Enroll a repository in registry.toml")
+    reposub.add_parser("list", help="List all enrolled repositories")
+    renroll = reposub.add_parser("enroll", help="Enroll a repository in registry.toml (atomic validated write)")
     renroll.add_argument("--repo", required=True, help="Repository full name (owner/name)")
     renroll.add_argument("--host", default="github.com")
     renroll.add_argument("--repo-id", type=int, default=0, help="Numeric GitHub repo ID (auto-fetched if 0)")
@@ -428,8 +581,28 @@ def build_parser() -> argparse.ArgumentParser:
     renroll.add_argument("--token-ref", default="")
     renroll.add_argument("--base", default="main")
     renroll.add_argument("--approve-external", action="store_true", help="Approve sending redacted diffs to external models")
+    renroll.add_argument("--allow-forks", action="store_true", help="Allow reviewing fork PRs")
+    renroll.add_argument("--sandbox", action="store_true", help="Enable sandbox validation for this repository")
     renroll.add_argument("--publish-summary", action="store_true", help="Post redacted advisory review summaries on GitHub PRs")
+    renroll.add_argument("--ci-workflow", default="")
+    renroll.add_argument("--required-jobs", default="", help="Comma-separated required CI job names")
     renroll.add_argument("--max-usd", type=float, default=2.0)
+    renroll.add_argument("--max-tokens", type=int, default=250_000)
+    rdisable = reposub.add_parser("disable", help="Disable an enrolled repository without removing it")
+    rdisable.add_argument("--repo", required=True)
+    rremove = reposub.add_parser("remove", help="Remove an enrolled repository from registry.toml")
+    rremove.add_argument("--repo", required=True)
+
+    p_agent = sub.add_parser("agent", help="Inspect and validate configured agents in .prkit/project.toml")
+    agsub = p_agent.add_subparsers(dest="agent_op", required=True)
+    agsub.add_parser("list", help="List configured agents, roles, efforts, guides, and path scopes")
+    agsub.add_parser("validate", help="Validate .prkit/project.toml agents and guide paths")
+
+    p_art = sub.add_parser("artifact", help="Manage local PRKit review/audit artifacts")
+    artsub = p_art.add_subparsers(dest="artifact_op", required=True)
+    apurge = artsub.add_parser("purge", help="Purge old artifact directories from PRKIT_HOME/artifacts")
+    apurge.add_argument("--days", type=int, default=30, help="Remove artifact directories older than N days (0 = all)")
+    apurge.add_argument("--dry-run", action="store_true")
 
     sub.add_parser("demo", help="Run the no-key local golden-path demonstration")
 
@@ -525,6 +698,8 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
         return EXIT_OK, {"schema": SCHEMA_VERSION, "dry_run": bool(args.dry_run), "repos": results}
     if cmd == "secret":
         store = SecretStore(data_dir)
+        if args.secret_op == "list":
+            return EXIT_OK, {"schema": SCHEMA_VERSION, "secrets": store.list_names()}
         if args.secret_op == "delete":
             removed = store.delete(args.name)
             return EXIT_OK, {"schema": SCHEMA_VERSION, "name": args.name, "deleted": removed}
@@ -561,6 +736,39 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
         saved_path = store.set(args.name, val)
         return EXIT_OK, {"schema": SCHEMA_VERSION, "name": args.name, "ref": f"store:{args.name}", "stored": str(saved_path)}
     if cmd == "repo":
+        if args.repo_op == "list":
+            reg = load_registry(data_dir)
+            return EXIT_OK, {
+                "schema": SCHEMA_VERSION,
+                "repos": [
+                    {
+                        "host": e.host,
+                        "repo_id": e.repo_id,
+                        "full_name": e.full_name,
+                        "enabled": e.enabled,
+                        "allowed_bases": list(e.allowed_bases),
+                        "external_processing_approved": e.external_processing_approved,
+                        "sandbox_enabled": e.sandbox_enabled,
+                    }
+                    for e in reg.values()
+                ],
+            }
+        if args.repo_op in ("disable", "remove"):
+            reg = load_registry(data_dir)
+            kept: list[RepoEnrollment] = []
+            matched = False
+            for e in reg.values():
+                if e.full_name.casefold() == args.repo.casefold():
+                    matched = True
+                    if args.repo_op == "disable":
+                        from dataclasses import replace
+                        kept.append(replace(e, enabled=False))
+                else:
+                    kept.append(e)
+            if not matched:
+                raise ConfigError(f"Repository {args.repo!r} not found in registry.toml")
+            _write_registry_atomic(data_dir, _render_registry_toml(kept))
+            return EXIT_OK, {"schema": SCHEMA_VERSION, "action": args.repo_op, "repo": args.repo}
         if args.repo_op == "enroll":
             secrets = SecretStore(data_dir)
             repo_id = int(args.repo_id)
@@ -583,40 +791,88 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
                 repo_id = int(info["id"])
                 if not args.base and info.get("default_branch"):
                     base_branch = str(info["default_branch"])
-            reg_path = data_dir / "registry.toml"
-            data_dir.mkdir(parents=True, exist_ok=True)
-            if not reg_path.exists():
-                reg_path.write_text(f"schema = {SCHEMA_VERSION}\n", encoding="utf-8")
-            block_lines = [
-                "",
-                "[[repos]]",
-                f'host = "{args.host}"',
-                f"installation_id = {int(args.installation_id)}",
-                f"repo_id = {repo_id}",
-                f'full_name = "{args.repo}"',
-                "enabled = true",
-                f'allowed_bases = ["{base_branch}"]',
-                f"external_processing_approved = {str(bool(args.approve_external)).lower()}",
-                f"publish_github_summary = {str(bool(args.publish_summary)).lower()}",
-                f"max_usd_per_pr = {float(args.max_usd)}",
-                f"enrolled_at = {int(time.time())}",
-            ]
-            if args.app_id:
-                block_lines.append(f"app_id = {int(args.app_id)}")
-            if args.app_key_ref:
-                block_lines.append(f'app_key_ref = "{args.app_key_ref}"')
-            if args.token_ref:
-                block_lines.append(f'token_ref = "{args.token_ref}"')
-            with reg_path.open("a", encoding="utf-8", newline="\n") as fh:
-                fh.write("\n".join(block_lines) + "\n")
-            # Validate immediately so malformed entries are caught right away
-            load_registry(data_dir)
+            existing = list(load_registry(data_dir).values())
+            req_jobs = tuple(j.strip() for j in args.required_jobs.split(",") if j.strip())
+            new_entry = RepoEnrollment(
+                host=args.host.lower(),
+                installation_id=int(args.installation_id),
+                repo_id=repo_id,
+                full_name=args.repo,
+                enabled=True,
+                allowed_bases=tuple(b.strip() for b in base_branch.split(",") if b.strip()) or ("main",),
+                external_processing_approved=bool(args.approve_external),
+                allow_forks=bool(args.allow_forks),
+                publish_github_summary=bool(args.publish_summary),
+                sandbox_enabled=bool(args.sandbox),
+                max_usd_per_pr=float(args.max_usd),
+                max_tokens_per_pr=int(args.max_tokens),
+                enrolled_at=float(int(time.time())),
+                app_id=int(args.app_id),
+                app_key_ref=args.app_key_ref,
+                token_ref=args.token_ref,
+                ci_workflow=args.ci_workflow,
+                required_jobs=req_jobs,
+            )
+            existing.append(new_entry)
+            _write_registry_atomic(data_dir, _render_registry_toml(existing))
             return EXIT_OK, {
                 "schema": SCHEMA_VERSION,
                 "enrolled": args.repo,
                 "repo_id": repo_id,
-                "registry": str(reg_path),
+                "registry": str(data_dir / "registry.toml"),
             }
+    if cmd == "agent":
+        manifest = load_project_manifest(repo_dir)
+        if args.agent_op == "list":
+            return EXIT_OK, {
+                "schema": SCHEMA_VERSION,
+                "automatic_roles": list(manifest.automatic_roles),
+                "audit_agents": list(manifest.audit.agents),
+                "agents": {
+                    name: {
+                        "role": a.role,
+                        "goal": a.goal,
+                        "effort": a.effort or "(inherit)",
+                        "mode": a.mode,
+                        "profile": a.profile or manifest.review_profile,
+                        "guides": list(manifest.effective_guides(name)),
+                        "paths": list(a.paths),
+                        "exclude_paths": list(a.exclude_paths),
+                        "pr_trigger": a.pr_trigger,
+                        "audit_enabled": a.audit_enabled,
+                    }
+                    for name, a in manifest.agents.items()
+                },
+            }
+        # validate
+        missing_guides: dict[str, list[str]] = {}
+        for name in manifest.agents:
+            missing = [
+                g for g in manifest.effective_guides(name)
+                if not any(ch in g for ch in ("*", "?", "[")) and not (repo_dir / g).is_file()
+            ]
+            if missing:
+                missing_guides[name] = missing
+        return EXIT_OK, {
+            "schema": SCHEMA_VERSION,
+            "valid": not missing_guides,
+            "agents_count": len(manifest.agents),
+            "test_profiles": sorted(manifest.test_profiles.keys()),
+            "missing_guides": missing_guides,
+        }
+    if cmd == "artifact":
+        if args.artifact_op == "purge":
+            art_root = data_dir / "artifacts"
+            cutoff = time.time() - (max(0, int(args.days)) * 86400)
+            removed: list[str] = []
+            if art_root.is_dir():
+                for child in sorted(art_root.rglob("*")):
+                    if child.is_dir() and (child.parent.name == "audits" or child.parent.name.startswith("pr-")):
+                        if args.days == 0 or child.stat().st_mtime < cutoff:
+                            removed.append(str(child))
+                            if not args.dry_run:
+                                shutil.rmtree(child, ignore_errors=True)
+            return EXIT_OK, {"schema": SCHEMA_VERSION, "dry_run": bool(args.dry_run), "purged": removed}
     if cmd == "status":
         enrollment = _resolve_enrollment(data_dir, args.repo, repo_dir)
         engine = _make_engine(data_dir, enrollment)
@@ -654,10 +910,89 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
                 reason=getattr(args, "reason", ""),
                 evidence=getattr(args, "evidence", ""),
                 apply_patch=bool(getattr(args, "apply_patch", False)),
+                dry_run=bool(getattr(args, "dry_run", False)),
                 repo_dir=repo_dir,
             )
         if op == "verify":
             return EXIT_OK, engine.verify(enrollment, args.pr)
+    if cmd == "audit":
+        import datetime as _dt
+        op = args.audit_op
+        if op == "schedule":
+            sched_time = args.time
+            if not sched_time and (repo_dir / ".prkit" / "project.toml").is_file():
+                sched_time = load_project_manifest(repo_dir).audit.schedule_utc
+            return EXIT_OK, plan_audit_schedule(
+                repo_dir=repo_dir,
+                schedule_utc=sched_time or "02:00",
+                data_dir=data_dir if args.data_dir else None,
+                approve_external=True,
+                sandbox=bool(args.sandbox),
+                task_name=args.task_name,
+            )
+
+        engine = _make_audit_engine(data_dir)
+        detected_repo = _detect_repo_full_name(repo_dir) or repo_dir.name
+        if op == "run":
+            external_ok = bool(args.approve_external)
+            sandbox_ok = bool(args.sandbox)
+            if not external_ok or not sandbox_ok:
+                registry = load_registry(data_dir)
+                if detected_repo:
+                    try:
+                        enr = find_enrollment(registry, full_name=detected_repo)
+                        external_ok = external_ok or enr.external_processing_approved
+                        sandbox_ok = sandbox_ok or enr.sandbox_enabled
+                    except PRKitError:
+                        pass
+            explicit_agents = [a.strip() for a in args.agents.split(",") if a.strip()] or None
+            cli_paths = tuple(p.strip() for p in args.paths.split(",") if p.strip())
+            audit_date = _dt.date.fromisoformat(args.date) if args.date else None
+            out_path = Path(args.out).expanduser() if args.out else None
+            return EXIT_OK, engine.run_audit(
+                repo_dir,
+                repo_key=detected_repo,
+                ref=args.ref,
+                explicit_agents=explicit_agents,
+                cli_paths=cli_paths,
+                focus=args.focus,
+                audit_date=audit_date,
+                out_path=out_path,
+                external_approved=external_ok,
+                sandbox_enabled=sandbox_ok,
+            )
+        if op == "list":
+            if not args.audit:
+                runs = engine.state.list_audit_runs()
+                return EXIT_OK, {"schema": SCHEMA_VERSION, "audits": runs}
+            aid = engine.resolve_audit_id("" if args.audit == "latest" else args.audit)
+            return EXIT_OK, engine.get_audit_view(aid)
+        if op == "report":
+            aid = engine.resolve_audit_id("" if args.audit in ("", "latest") else args.audit)
+            if args.format == "json" or args.as_json:
+                view = engine.get_audit_view(aid)
+                if args.out:
+                    Path(args.out).write_text(json.dumps(view, indent=2), encoding="utf-8")
+                return EXIT_OK, view
+            md = engine.render_report(aid)
+            if args.out:
+                Path(args.out).write_text(md, encoding="utf-8", newline="\n")
+            return EXIT_OK, md
+        aid = engine.resolve_audit_id("" if args.audit in ("", "latest") else args.audit)
+        if op == "show":
+            return EXIT_OK, engine.show_finding(aid, args.finding)
+        if op in ("accept", "modify", "reject", "resolve"):
+            return EXIT_OK, engine.decide_finding(
+                aid,
+                args.finding,
+                action=op,
+                reason=getattr(args, "reason", ""),
+                evidence=getattr(args, "evidence", ""),
+                apply_patch=bool(getattr(args, "apply_patch", False)),
+                dry_run=bool(getattr(args, "dry_run", False)),
+                repo_dir=repo_dir,
+                allow_base_branch=bool(getattr(args, "allow_base_branch", False)),
+            )
     if cmd == "upgrade":
         return EXIT_OK, {
             "schema": SCHEMA_VERSION,

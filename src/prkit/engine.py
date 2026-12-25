@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from prkit import SCHEMA_VERSION
+from prkit.agent_loop import AGENTIC_TOOL_CONTRACT, AgenticSandboxSession, run_agentic_loop
 from prkit.config import ProfilesConfig, ProjectManifest, RepoEnrollment, parse_project_manifest
 from prkit.errors import (
     ActionRequiredError,
@@ -21,7 +22,7 @@ from prkit.errors import (
     PolicyError,
 )
 from prkit.github import GitHubClient
-from prkit.patches import apply_verified_patches, build_patch, is_safe_patch_path, sha256_bytes
+from prkit.patches import apply_verified_patches, build_patch, is_safe_finding_path, sha256_bytes
 from prkit.providers import ProviderResponse, ProviderRouter
 from prkit.redact import clean_line, scrub_markdown
 from prkit.roles import build_messages, prepare_diff, safe_lookup, select_roles
@@ -165,30 +166,84 @@ class ReviewEngine:
                 if role in existing_roles and cache_file.is_file():
                     return role, json.loads(cache_file.read_text(encoding="utf-8"))
 
-                guide_paths = (manifest.guides.get(role, ()) if manifest else ())
+                agent_cfg = manifest.get_agent(role) if manifest else None
+                guide_paths = manifest.effective_guides(role) if manifest else ()
+                role_diff_text = diff_text
+                role_allowed_lines = allowed_lines
+                if agent_cfg and (agent_cfg.paths or agent_cfg.exclude_paths):
+                    role_diff_text, role_allowed_lines, _ = prepare_diff(
+                        files,
+                        max_chars=self.profiles.diff_max_chars,
+                        include_paths=agent_cfg.paths,
+                        exclude_paths=agent_cfg.exclude_paths,
+                    )
+                    if not role_diff_text:
+                        self.state.upsert_role_run(
+                            scope,
+                            pr_number,
+                            request_id,
+                            role,
+                            state="complete",
+                            attempts=0,
+                            route_label="skipped/out-of-scope",
+                            diagnosis="No changed files matched agent path scope.",
+                        )
+                        role_out = {"route_label": "skipped/out-of-scope", "diagnosis": "No changed files matched agent path scope.", "findings": []}
+                        cache_file.write_text(json.dumps(role_out, indent=2), encoding="utf-8")
+                        return role, role_out
+
+                is_agentic = bool(agent_cfg and agent_cfg.mode == "agentic_sandbox")
                 messages = build_messages(
                     role=role,
-                    diff_text=diff_text,
+                    diff_text=role_diff_text,
                     source_lines=source_lines,
                     base_snapshot=base_snapshot,
                     guide_paths=guide_paths,
                     focus=effective_focus,
+                    agent=agent_cfg,
                     lookup_lines=self.profiles.lookup_lines,
                     max_lookups=self.profiles.max_lookups,
                     lookup_max_chars=self.profiles.lookup_max_chars,
+                    guide_max_chars=(manifest.audit.guide_max_chars if manifest else 0),
                 )
+                if is_agentic:
+                    messages[0]["content"] += "\n\n" + AGENTIC_TOOL_CONTRACT
                 session_id = f"prkit-{enrollment.repo_id}-{pr_number}-{request_id}-{role}"
                 attempts = 0
+                total_prompt_tokens = 0
+                total_completion_tokens = 0
+                total_cost_usd: float | None = None
                 final_resp: ProviderResponse | None = None
+                agent_test_history: list[dict[str, Any]] = []
+                profile_override = (
+                    (agent_cfg.profile if agent_cfg and agent_cfg.profile else None)
+                    or (manifest.review_profile if manifest and role not in self.profiles.roles else None)
+                )
+                effort_override = (agent_cfg.effort if agent_cfg and agent_cfg.effort else None)
 
-                for step in range(self.profiles.lookup_rounds + 1):
-                    attempts += 1
+                if is_agentic:
+                    agent_tp = (
+                        {k: v for k, v in manifest.test_profiles.items() if not agent_cfg.test_profiles or k in agent_cfg.test_profiles}
+                        if manifest else {}
+                    )
+                    sb_session = AgenticSandboxSession(
+                        snapshot=head_snapshot,
+                        images=self.profiles.images,
+                        test_profiles=agent_tp,
+                        sandbox_enabled=True,
+                        allow_os_fallback=True,
+                    )
                     try:
-                        resp = self.router.invoke(
-                            role,
-                            f"{session_id}-s{step}",
-                            messages,
+                        final_resp, attempts, total_prompt_tokens, total_completion_tokens, total_cost_usd, agent_test_history = run_agentic_loop(
+                            router=self.router,
+                            role=role,
+                            session_id=session_id,
+                            messages=messages,
+                            session=sb_session,
+                            max_turns=agent_cfg.max_turns if agent_cfg else 8,
                             external_approved=enrollment.external_processing_approved,
+                            profile_override=profile_override,
+                            effort_override=effort_override,
                         )
                     except Exception as exc:
                         uncertain = getattr(exc, "code", "") == "provider_timeout"
@@ -198,29 +253,65 @@ class ReviewEngine:
                             request_id,
                             role,
                             state="failed",
-                            attempts=attempts,
+                            attempts=max(1, attempts),
+                            prompt_tokens=total_prompt_tokens,
+                            completion_tokens=total_completion_tokens,
+                            cost_usd=total_cost_usd,
                             error_category=getattr(exc, "code", type(exc).__name__),
                             billing_uncertain=uncertain,
                         )
                         raise
+                else:
+                    for step in range(self.profiles.lookup_rounds + 1):
+                        attempts += 1
+                        try:
+                            resp = self.router.invoke(
+                                role,
+                                f"{session_id}-s{step}",
+                                messages,
+                                external_approved=enrollment.external_processing_approved,
+                                profile_override=profile_override,
+                                effort_override=effort_override,
+                            )
+                        except Exception as exc:
+                            uncertain = getattr(exc, "code", "") == "provider_timeout"
+                            self.state.upsert_role_run(
+                                scope,
+                                pr_number,
+                                request_id,
+                                role,
+                                state="failed",
+                                attempts=attempts,
+                                prompt_tokens=total_prompt_tokens,
+                                completion_tokens=total_completion_tokens,
+                                cost_usd=total_cost_usd,
+                                error_category=getattr(exc, "code", type(exc).__name__),
+                                billing_uncertain=uncertain,
+                            )
+                            raise
 
-                    parsed = resp.parsed
-                    if step < self.profiles.lookup_rounds and isinstance(parsed.get("lookups"), list):
-                        retrieved = safe_lookup(
-                            source_lines,
-                            parsed["lookups"],
-                            max_queries=self.profiles.max_lookups,
-                            window_lines=self.profiles.lookup_lines,
-                            max_chars=self.profiles.lookup_max_chars,
-                        )
-                        messages.append({"role": "assistant", "content": json.dumps(parsed)})
-                        messages.append({
-                            "role": "user",
-                            "content": f"Read-only lookup results. Return final JSON now.\n{retrieved}",
-                        })
-                        continue
-                    final_resp = resp
-                    break
+                        total_prompt_tokens += resp.prompt_tokens
+                        total_completion_tokens += resp.completion_tokens
+                        if resp.cost_usd is not None:
+                            total_cost_usd = (total_cost_usd or 0.0) + resp.cost_usd
+
+                        parsed = resp.parsed
+                        if step < self.profiles.lookup_rounds and isinstance(parsed.get("lookups"), list):
+                            retrieved = safe_lookup(
+                                source_lines,
+                                parsed["lookups"],
+                                max_queries=self.profiles.max_lookups,
+                                window_lines=self.profiles.lookup_lines,
+                                max_chars=self.profiles.lookup_max_chars,
+                            )
+                            messages.append({"role": "assistant", "content": json.dumps(parsed)})
+                            messages.append({
+                                "role": "user",
+                                "content": f"Read-only lookup results. Return final JSON now.\n{retrieved}",
+                            })
+                            continue
+                        final_resp = resp
+                        break
 
                 if final_resp is None or not isinstance(final_resp.parsed.get("findings"), list):
                     self.state.upsert_role_run(
@@ -230,12 +321,20 @@ class ReviewEngine:
                         role,
                         state="failed",
                         attempts=attempts,
+                        prompt_tokens=total_prompt_tokens,
+                        completion_tokens=total_completion_tokens,
+                        cost_usd=total_cost_usd,
                         error_category="incomplete_response",
                     )
                     raise ConfigError(f"Role {role!r} did not return a valid findings list")
 
-                raw_findings = final_resp.parsed["findings"][:6]
-                diagnosis = scrub_markdown(str(final_resp.parsed.get("diagnosis", "")), max_len=1000)
+                raw_findings = (
+                    final_resp.parsed["findings"][: agent_cfg.max_findings]
+                    if agent_cfg and agent_cfg.max_findings > 0
+                    else final_resp.parsed["findings"]
+                )
+                diagnosis = scrub_markdown(str(final_resp.parsed.get("diagnosis", "")))
+                role_tag = role[:3] if role in ("security", "integration", "recovery") else role
 
                 normalized: list[dict[str, Any]] = []
                 for idx, item in enumerate(raw_findings, start=1):
@@ -244,33 +343,37 @@ class ReviewEngine:
                     fpath = item.get("path", "")
                     fline = item.get("line", 1)
                     evidence = str(item.get("evidence") or item.get("body") or "").strip()
-                    if not isinstance(fpath, str) or not is_safe_patch_path(fpath) or not isinstance(fline, int) or not evidence:
+                    if not isinstance(fpath, str) or not is_safe_finding_path(fpath) or not isinstance(fline, int) or not evidence:
                         continue
                     sev = str(item.get("severity", "medium")).lower()
                     if sev not in VALID_SEVERITIES:
                         sev = "medium"
 
-                    fid = f"F-{role[:3]}-{idx}" if request_id == "initial" else f"F-{request_id[:6]}-{role[:3]}-{idx}"
+                    fid = f"F-{role_tag}-{idx}" if request_id == "initial" else f"F-{request_id[:6]}-{role_tag}-{idx}"
                     record: dict[str, Any] = {
                         "id": fid,
                         "role": role,
                         "severity": sev,
                         "path": fpath,
                         "line": fline,
-                        "evidence": scrub_markdown(evidence, max_len=600),
-                        "reproduction": scrub_markdown(str(item.get("reproduction", "")), max_len=400),
-                        "consequence": scrub_markdown(str(item.get("consequence", "")), max_len=400),
-                        "proposed_fix": scrub_markdown(str(item.get("proposed_fix", "")), max_len=400),
+                        "evidence": scrub_markdown(evidence),
+                        "reproduction": scrub_markdown(str(item.get("reproduction", ""))),
+                        "consequence": scrub_markdown(str(item.get("consequence", ""))),
+                        "proposed_fix": scrub_markdown(str(item.get("proposed_fix", ""))),
                         "patch_sha256": "",
                         "patch_files": [],
                         "patch_outputs": {},
                         "test_id": "",
                         "validation": "unverified",
-                        "validation_detail": {"status": "unverified", "reason": "no_patch"},
+                        "validation_detail": {
+                            "status": "unverified",
+                            "reason": "no_patch",
+                            **({"agent_test_runs": agent_test_history} if agent_test_history else {}),
+                        },
                     }
 
                     edits = item.get("edits")
-                    if not edits and isinstance(item.get("replacement"), str) and (fpath, fline) in allowed_lines:
+                    if not edits and isinstance(item.get("replacement"), str) and (fpath, fline) in role_allowed_lines:
                         src_lines = source_lines.get(fpath, [])
                         if 0 < fline <= len(src_lines):
                             edits = [{"path": fpath, "old": src_lines[fline - 1], "new": item["replacement"]}]
@@ -290,7 +393,11 @@ class ReviewEngine:
                                 changed_map,
                                 self.profiles.images,
                                 enabled=enrollment.sandbox_enabled,
+                                test_profiles=(manifest.test_profiles if manifest else None),
+                                allow_os_fallback=is_agentic,
                             )
+                            if agent_test_history:
+                                val["agent_test_runs"] = agent_test_history
                             record["validation"] = val["status"]
                             record["validation_detail"] = val
                         except PatchError as exc:
@@ -310,9 +417,9 @@ class ReviewEngine:
                     provider=final_resp.provider,
                     model=final_resp.model,
                     generation_id=final_resp.generation_id,
-                    prompt_tokens=final_resp.prompt_tokens,
-                    completion_tokens=final_resp.completion_tokens,
-                    cost_usd=final_resp.cost_usd,
+                    prompt_tokens=total_prompt_tokens,
+                    completion_tokens=total_completion_tokens,
+                    cost_usd=total_cost_usd,
                     diagnosis=diagnosis,
                 )
                 role_out = {
@@ -490,14 +597,21 @@ class ReviewEngine:
         reason: str = "",
         evidence: str = "",
         apply_patch: bool = False,
+        dry_run: bool = False,
         repo_dir: Path | None = None,
         actor: str = "",
         allow_base_branch: bool = False,
     ) -> dict[str, Any]:
         scope = RepoScope(enrollment.host, enrollment.installation_id, enrollment.repo_id)
-        finding = self.state.get_finding(scope, pr_number, finding_id)
-        if finding is None:
-            raise ConfigError(f"Finding {finding_id!r} not found for PR #{pr_number}")
+        finding_ids = [f.strip() for f in finding_id.split(",") if f.strip()]
+        if not finding_ids:
+            raise ConfigError("At least one finding ID is required")
+        findings = []
+        for fid in finding_ids:
+            f = self.state.get_finding(scope, pr_number, fid)
+            if f is None:
+                raise ConfigError(f"Finding {fid!r} not found for PR #{pr_number}")
+            findings.append(f)
         if action not in ("accept", "modify", "reject", "resolve"):
             raise ConfigError(f"Unsupported action: {action!r}")
         if action in ("modify", "reject") and not reason.strip():
@@ -509,16 +623,30 @@ class ReviewEngine:
         if apply_patch:
             if action not in ("accept", "modify"):
                 raise ConfigError("--apply is only valid with accept or modify")
-            if not finding["patch_sha256"]:
-                raise PatchError(f"Finding {finding_id} does not include an applicable patch")
-            pfile = self._round_dir(scope, pr_number, finding["round"]) / f"{finding_id}.patch"
-            if not pfile.is_file():
-                raise PatchError(f"Patch artifact missing for {finding_id}")
+            batch: list[tuple[bytes, dict[str, Any]]] = []
+            for f in findings:
+                if not f["patch_sha256"]:
+                    raise PatchError(f"Finding {f['id']} does not include an applicable patch")
+                pfile = self._round_dir(scope, pr_number, f["round"]) / f"{f['id']}.patch"
+                if not pfile.is_file():
+                    raise PatchError(f"Patch artifact missing for {f['id']}")
+                batch.append((pfile.read_bytes(), f))
+            protected = ("", *enrollment.allowed_bases) if enrollment.allowed_bases else ("", "main", "master")
             apply_result = apply_verified_patches(
                 repo_dir or Path.cwd(),
-                [(pfile.read_bytes(), finding)],
+                batch,
+                expected_branch_not=protected,
                 allow_base_branch=allow_base_branch,
+                dry_run=dry_run,
             )
+            if dry_run:
+                return {
+                    "schema": SCHEMA_VERSION,
+                    "action": action,
+                    "dry_run": True,
+                    "findings": findings,
+                    "apply": apply_result,
+                }
 
         resolution_map = {
             "accept": "resolved",
@@ -526,21 +654,25 @@ class ReviewEngine:
             "reject": "dismissed",
             "resolve": "resolved",
         }
-        updated = self.state.record_decision(
-            scope,
-            pr_number,
-            finding_id,
-            decision=action,
-            resolution=resolution_map[action],
-            reason=clean_line(reason, max_len=400),
-            actor=actor or getpass.getuser(),
-            evidence=clean_line(evidence, max_len=400),
-            extra={"applied": bool(apply_result)},
-        )
+        updated_list = [
+            self.state.record_decision(
+                scope,
+                pr_number,
+                f["id"],
+                decision=action,
+                resolution=resolution_map[action],
+                reason=clean_line(reason),
+                actor=actor or getpass.getuser(),
+                evidence=clean_line(evidence),
+                extra={"applied": bool(apply_result)},
+            )
+            for f in findings
+        ]
         return {
             "schema": SCHEMA_VERSION,
             "action": action,
-            "finding": updated,
+            "finding": updated_list[0],
+            **({"findings": updated_list} if len(updated_list) > 1 else {}),
             "apply": apply_result,
         }
 

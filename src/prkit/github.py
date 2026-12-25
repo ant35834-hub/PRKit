@@ -23,7 +23,7 @@ from typing import Any, Callable
 
 from prkit import __version__
 from prkit.errors import GitHubError, PolicyError
-from prkit.redact import PEM_MARKER, clean_line, is_private_path
+from prkit.redact import clean_line, contains_pem_private_key, is_private_path
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -54,7 +54,7 @@ def default_transport(
         with opener.open(req, timeout=timeout) as resp:
             return HttpResponse(
                 status=resp.status,
-                body=resp.read(32_000_000),
+                body=resp.read(),
                 headers={k.lower(): v for k, v in resp.headers.items()},
             )
     except urllib.error.HTTPError as exc:
@@ -76,7 +76,7 @@ def default_transport(
                 with opener.open(req2, timeout=timeout) as resp2:
                     return HttpResponse(
                         status=resp2.status,
-                        body=resp2.read(32_000_000),
+                        body=resp2.read(),
                         headers={k.lower(): v for k, v in resp2.headers.items()},
                     )
         detail = ""
@@ -170,8 +170,8 @@ def mint_installation_token(
 def extract_tarball_snapshot(
     tarball_bytes: bytes,
     *,
-    max_file_bytes: int = 4_000_000,
-    max_total_bytes: int = 64_000_000,
+    max_file_bytes: int | None = None,
+    max_total_bytes: int | None = None,
 ) -> dict[str, str]:
     """Safely extract text files from a GitHub tarball archive, skipping private/binary files."""
     source: dict[str, str] = {}
@@ -181,21 +181,26 @@ def extract_tarball_snapshot(
             if not member.isfile() or member.issym() or member.islnk():
                 continue
             rel = member.name.partition("/")[2]
-            if not rel or member.size > max_file_bytes or is_private_path(rel):
+            if not rel or is_private_path(rel):
+                continue
+            if max_file_bytes is not None and member.size > max_file_bytes:
                 continue
             extracted = archive.extractfile(member)
             if extracted is None:
                 continue
-            raw = extracted.read(max_file_bytes + 1)
-            if len(raw) > max_file_bytes or b"\0" in raw or PEM_MARKER.encode("ascii") in raw:
+            raw = extracted.read() if max_file_bytes is None else extracted.read(max_file_bytes + 1)
+            if (max_file_bytes is not None and len(raw) > max_file_bytes) or b"\0" in raw:
                 continue
-            total += len(raw)
-            if total > max_total_bytes:
-                break
             try:
-                source[rel] = raw.decode("utf-8-sig").replace("\r\n", "\n")
+                text = raw.decode("utf-8-sig").replace("\r\n", "\n")
             except UnicodeError:
                 continue
+            if contains_pem_private_key(text):
+                continue
+            total += len(raw)
+            if max_total_bytes is not None and total > max_total_bytes:
+                break
+            source[rel] = text
     if not source:
         raise GitHubError("Snapshot archive contained no eligible text files")
     return source
@@ -269,13 +274,11 @@ class GitHubClient:
             return 304, [], headers.get("etag", etag)
         items = list(first_page or [])
         next_url = self._next_link(headers.get("link", ""))
-        pages = 1
-        while next_url and pages < 20:
+        while next_url:
             _, page_data, page_headers = self.request_json("GET", next_url)
             if isinstance(page_data, list):
                 items.extend(page_data)
             next_url = self._next_link(page_headers.get("link", ""))
-            pages += 1
         return status, items, headers.get("etag", "")
 
     def get_repo(self, repo: str) -> dict[str, Any]:
@@ -294,13 +297,11 @@ class GitHubClient:
         _, data, headers = self.request_json("GET", f"repos/{repo}/pulls/{pr_number}/files?per_page=100")
         items = list(data or [])
         next_url = self._next_link(headers.get("link", ""))
-        pages = 1
-        while next_url and pages < 15:
+        while next_url:
             _, page_data, page_headers = self.request_json("GET", next_url)
             if isinstance(page_data, list):
                 items.extend(page_data)
             next_url = self._next_link(page_headers.get("link", ""))
-            pages += 1
         return items
 
     def get_snapshot(self, repo: str, sha: str) -> dict[str, str]:

@@ -34,6 +34,7 @@ DEFAULT_URLS = {
     "openai": "https://api.openai.com/v1/chat/completions",
     "openrouter": "https://openrouter.ai/api/v1/chat/completions",
     "anthropic": "https://api.anthropic.com/v1/messages",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
     "opencode_go": "https://opencode.ai/zen/go/v1/chat/completions",
     "local": "http://127.0.0.1:11434/v1/chat/completions",
 }
@@ -83,7 +84,7 @@ def _http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str], 
     opener = urllib.request.build_opener(_NoRedirectHandler)
     try:
         with opener.open(req, timeout=timeout) as resp:
-            return json.loads(resp.read(4_000_000).decode("utf-8"))
+            return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         body = b""
         try:
@@ -122,9 +123,11 @@ def build_request(
     api_key: str,
     *,
     probe: bool = False,
+    effort: str | None = None,
 ) -> tuple[str, dict[str, Any], dict[str, str]]:
-    """Build (url, payload, headers) for the configured adapter, translating high effort."""
+    """Build (url, payload, headers) for the configured adapter, translating effort levels."""
     adapter = route.adapter
+    effective_effort = (route.effort or effort or cfg.effort or "high").lower()
     max_tokens = 2048 if probe else cfg.max_tokens
     headers: dict[str, str] = {
         "Content-Type": "application/json",
@@ -142,14 +145,44 @@ def build_request(
         }
         if system_parts:
             payload["system"] = "\n\n".join(system_parts)
-        if cfg.effort == "high":
-            budget = min(max(1024, max_tokens // 2), 16384)
+        budget_map = {
+            "low": min(2048, max(1024, max_tokens // 4)),
+            "medium": min(6144, max(1024, max_tokens // 3)),
+            "high": min(max(1024, max_tokens // 2), 16384),
+            "max": min(max(2048, (max_tokens * 3) // 4), 32768),
+        }
+        budget = budget_map.get(effective_effort, budget_map["high"])
+        if budget < max_tokens:
             payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
         headers["x-api-key"] = api_key
         headers["anthropic-version"] = "2023-06-01"
         return url, payload, headers
 
-    url = route.base_url or DEFAULT_URLS[adapter]
+    if adapter == "gemini":
+        url = (route.base_url or DEFAULT_URLS["gemini"]).format(model=route.model)
+        system_parts = [m["content"] for m in messages if m["role"] == "system"]
+        contents = [
+            {
+                "role": "model" if m["role"] == "assistant" else "user",
+                "parts": [{"text": m["content"]}],
+            }
+            for m in messages
+            if m["role"] != "system"
+        ]
+        gen_cfg: dict[str, Any] = {
+            "maxOutputTokens": max_tokens,
+            "responseMimeType": "application/json",
+        }
+        budget_map = {"low": 1024, "medium": 4096, "high": 12288, "max": 24576}
+        if route.thinking or effective_effort in budget_map:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": budget_map.get(effective_effort, 12288)}
+        payload = {"contents": contents, "generationConfig": gen_cfg}
+        if system_parts:
+            payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
+        headers["x-goog-api-key"] = api_key
+        return url, payload, headers
+
+    url = route.base_url or DEFAULT_URLS.get(adapter, "")
     payload = {
         "model": route.model,
         "messages": messages,
@@ -160,7 +193,7 @@ def build_request(
         if cfg.strict_precision:
             raise PolicyError("strict_precision is enabled; opencode_go precision is undisclosed")
         headers["x-opencode-session"] = session_id
-        payload["reasoning_effort"] = cfg.effort
+        payload["reasoning_effort"] = effective_effort
         if route.thinking:
             payload["thinking"] = {"type": "enabled"}
         tier = route.service_tier or ("fast" if "deepseek" in route.model.lower() else "")
@@ -179,7 +212,8 @@ def build_request(
             provider_cfg["only"] = [route.endpoint]
         if cfg.strict_precision:
             provider_cfg["quantizations"] = list(STRICT_PRECISION_QUANTIZATIONS)
-        payload["reasoning"] = {"effort": cfg.effort, "exclude": True}
+        or_effort = "high" if effective_effort == "max" and not route.effort else effective_effort
+        payload["reasoning"] = {"effort": or_effort, "exclude": True}
         payload["provider"] = provider_cfg
         headers["Authorization"] = f"Bearer {api_key}"
         return url, payload, headers
@@ -187,13 +221,24 @@ def build_request(
     if adapter == "openai":
         payload.pop("max_tokens", None)
         payload["max_completion_tokens"] = max_tokens
-        payload["reasoning_effort"] = cfg.effort
+        oa_effort = "high" if effective_effort == "max" and not route.effort else effective_effort
+        payload["reasoning_effort"] = oa_effort
         headers["Authorization"] = f"Bearer {api_key}"
         return url, payload, headers
 
+    if adapter == "openai_compatible":
+        if not url or not url.startswith(("https://", "http://127.0.0.1", "http://localhost", "http://[::1]")):
+            raise PolicyError("openai_compatible adapter requires an https:// or loopback base_url")
+        if route.thinking:
+            payload["reasoning_effort"] = effective_effort
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        return url, payload, headers
+
     if adapter == "local":
-        if not url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]")):
-            raise PolicyError("local adapter base_url must point to a loopback address")
+        is_loopback = url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+        if not is_loopback and not route.allow_remote_private:
+            raise PolicyError("local adapter base_url must point to a loopback address (or set allow_remote_private = true)")
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         return url, payload, headers
@@ -227,6 +272,28 @@ def parse_provider_payload(
         gen_id = str(result.get("id", ""))
         provider_name = "anthropic"
         raw_cost = None
+    elif adapter == "gemini":
+        candidates = result.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            raise ProviderError("Gemini returned empty candidates")
+        cand = candidates[0]
+        finish = cand.get("finishReason", "")
+        if finish not in ("STOP", ""):
+            raise ProviderError(f"Incomplete Gemini response: finishReason={finish!r}")
+        parts = (cand.get("content") or {}).get("parts", [])
+        text_blocks = [
+            p.get("text", "")
+            for p in parts
+            if isinstance(p, dict) and isinstance(p.get("text"), str) and not p.get("thought")
+        ]
+        body = "\n".join(text_blocks).strip()
+        usage = result.get("usageMetadata") or {}
+        pt = int(usage.get("promptTokenCount", 0))
+        ct = int(usage.get("candidatesTokenCount", 0))
+        reported_model = str(result.get("modelVersion", route.model))
+        gen_id = str(result.get("responseId", ""))
+        provider_name = "gemini"
+        raw_cost = None
     else:
         choices = result.get("choices")
         if not isinstance(choices, list) or not choices:
@@ -255,8 +322,11 @@ def parse_provider_payload(
     except json.JSONDecodeError as exc:
         raise ProviderError("Model returned invalid JSON") from exc
 
-    if not isinstance(parsed, dict) or not isinstance(parsed.get("findings", parsed.get("lookups")), list):
-        raise ProviderError("Model JSON missing required 'findings' or 'lookups' list")
+    has_valid_action = any(
+        isinstance(parsed.get(k), list) for k in ("findings", "lookups", "tool_calls", "actions")
+    )
+    if not isinstance(parsed, dict) or not has_valid_action:
+        raise ProviderError("Model JSON missing required 'findings', 'lookups', or 'tool_calls' list")
 
     return ProviderResponse(
         route_label=f"{route.name}/{reported_model or route.model}",
@@ -306,8 +376,10 @@ class ProviderRouter:
         external_approved: bool = False,
         only_route: str | None = None,
         probe: bool = False,
+        profile_override: str | None = None,
+        effort_override: str | None = None,
     ) -> ProviderResponse:
-        profile_name = self.cfg.roles.get(role)
+        profile_name = profile_override or self.cfg.roles.get(role) or self.cfg.default_profile
         if not profile_name:
             raise ConfigError(f"Role {role!r} is not mapped in profiles.toml")
         routes = self.cfg.profiles.get(profile_name, ())
@@ -347,10 +419,16 @@ class ProviderRouter:
                     )
 
                 api_key = self.secrets.resolve(route.api_key_ref) if route.api_key_ref else ""
-                if route.adapter != "local" and not api_key:
+                if route.adapter not in ("local", "openai_compatible") and not api_key:
                     raise ProviderAuthError(f"Missing api_key_ref on route {route.name!r}")
                 url, payload, headers = build_request(
-                    route, self.cfg, session_id, messages, api_key, probe=probe
+                    route,
+                    self.cfg,
+                    session_id,
+                    messages,
+                    api_key,
+                    probe=probe,
+                    effort=effort_override,
                 )
                 raw_resp = self.http_post(url, payload, headers, self.cfg.timeout)
                 return parse_provider_payload(route, raw_resp, time.monotonic() - start)
@@ -367,6 +445,10 @@ class ProviderRouter:
                     self.state.set_cooldown(route.name, time.time() + delay)
                 errors.append(f"{route.name}:rate_limit")
             except ProviderError as exc:
+                if self.state is not None and self.cfg.cooldown > 0:
+                    # Short circuit-breaker cooldown on 5xx / timeout so parallel workers fail over fast
+                    backoff = max(30.0, float(self.cfg.cooldown) / 4.0)
+                    self.state.set_cooldown(route.name, time.time() + backoff)
                 errors.append(f"{route.name}:{exc.code}")
 
         if only_route and not errors:

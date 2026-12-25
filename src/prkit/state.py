@@ -22,6 +22,8 @@ from typing import Any, Iterator
 from prkit import SCHEMA_VERSION
 from prkit.errors import BudgetExceededError, ConfigError, PendingError
 
+DB_SCHEMA_VERSION = 2
+
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
@@ -142,6 +144,80 @@ CREATE TABLE IF NOT EXISTS provider_cooldowns (
     route_name TEXT PRIMARY KEY,
     until_ts REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS audit_runs (
+    audit_id TEXT PRIMARY KEY,
+    repo_key TEXT NOT NULL,
+    repo_path TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    audit_date TEXT NOT NULL,
+    state TEXT NOT NULL,
+    report_path TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    files_scanned INTEGER NOT NULL DEFAULT 0,
+    files_omitted INTEGER NOT NULL DEFAULT 0,
+    error_code TEXT NOT NULL DEFAULT '',
+    started_at REAL NOT NULL,
+    finished_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS audit_agent_runs (
+    audit_id TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    state TEXT NOT NULL,
+    effort TEXT NOT NULL DEFAULT '',
+    route_label TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    files_assigned INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL,
+    diagnosis TEXT NOT NULL DEFAULT '',
+    error_category TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (audit_id, agent),
+    FOREIGN KEY (audit_id) REFERENCES audit_runs (audit_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS audit_findings (
+    audit_id TEXT NOT NULL,
+    finding_id TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'quality',
+    severity TEXT NOT NULL,
+    path TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    evidence TEXT NOT NULL,
+    reproduction TEXT NOT NULL DEFAULT '',
+    consequence TEXT NOT NULL DEFAULT '',
+    proposed_fix TEXT NOT NULL DEFAULT '',
+    patch_sha256 TEXT NOT NULL DEFAULT '',
+    patch_files_json TEXT NOT NULL DEFAULT '[]',
+    patch_outputs_json TEXT NOT NULL DEFAULT '{}',
+    test_id TEXT NOT NULL DEFAULT '',
+    validation_status TEXT NOT NULL DEFAULT 'unverified',
+    validation_json TEXT NOT NULL DEFAULT '{}',
+    decision TEXT NOT NULL DEFAULT 'pending',
+    resolution TEXT NOT NULL DEFAULT 'open',
+    decision_reason TEXT NOT NULL DEFAULT '',
+    decision_actor TEXT NOT NULL DEFAULT '',
+    decision_at REAL,
+    resolution_evidence TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (audit_id, finding_id),
+    FOREIGN KEY (audit_id) REFERENCES audit_runs (audit_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS audit_dispositions_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at REAL NOT NULL,
+    audit_id TEXT NOT NULL,
+    finding_id TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}'
+);
 """
 
 
@@ -173,6 +249,14 @@ class StateStore:
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if ver < 2:
+                # Migration v1 -> v2: add actor_type tracking to findings & audit_findings
+                for tbl in ("findings", "audit_findings"):
+                    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                    if "actor_type" not in cols:
+                        conn.execute(f"ALTER TABLE {tbl} ADD COLUMN actor_type TEXT NOT NULL DEFAULT ''")
+                conn.execute(f"PRAGMA user_version = {DB_SCHEMA_VERSION}")
 
     def claim_round(
         self,
@@ -716,6 +800,329 @@ class StateStore:
                 return True
             except sqlite3.IntegrityError:
                 return False
+
+    def create_audit_run(
+        self,
+        *,
+        audit_id: str,
+        repo_key: str,
+        repo_path: str,
+        commit_sha: str,
+        audit_date: str,
+    ) -> dict[str, Any]:
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO audit_runs (
+                    audit_id, repo_key, repo_path, commit_sha, audit_date,
+                    state, started_at
+                ) VALUES (?, ?, ?, ?, ?, 'running', ?)
+                """,
+                (audit_id, repo_key, repo_path, commit_sha, audit_date, now),
+            )
+            row = conn.execute("SELECT * FROM audit_runs WHERE audit_id=?", (audit_id,)).fetchone()
+            return dict(row)
+
+    def update_audit_run(self, audit_id: str, **fields: Any) -> None:
+        allowed = {
+            "state",
+            "report_path",
+            "summary",
+            "files_scanned",
+            "files_omitted",
+            "error_code",
+            "finished_at",
+        }
+        bad = set(fields) - allowed
+        if bad:
+            raise ConfigError(f"Invalid audit_run fields: {sorted(bad)}")
+        if not fields:
+            return
+        cols = ", ".join(f"{k}=?" for k in fields)
+        vals = list(fields.values()) + [audit_id]
+        with self._connect() as conn:
+            conn.execute(f"UPDATE audit_runs SET {cols} WHERE audit_id=?", vals)
+
+    def get_audit_run(self, audit_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM audit_runs WHERE audit_id=?", (audit_id,)).fetchone()
+            return dict(row) if row else None
+
+    def list_audit_runs(self, *, repo_key: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if repo_key:
+                rows = conn.execute(
+                    "SELECT * FROM audit_runs WHERE repo_key=? ORDER BY started_at DESC LIMIT ?",
+                    (repo_key, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM audit_runs ORDER BY started_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def latest_audit_run(self, *, repo_key: str | None = None) -> dict[str, Any] | None:
+        runs = self.list_audit_runs(repo_key=repo_key, limit=1)
+        return runs[0] if runs else None
+
+    def upsert_audit_agent_run(
+        self,
+        audit_id: str,
+        agent: str,
+        *,
+        state: str,
+        effort: str = "",
+        route_label: str = "",
+        provider: str = "",
+        model: str = "",
+        files_assigned: int = 0,
+        attempts: int = 1,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        cost_usd: float | None = None,
+        diagnosis: str = "",
+        error_category: str = "",
+    ) -> None:
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO audit_agent_runs (
+                    audit_id, agent, state, effort, route_label, provider, model,
+                    files_assigned, attempts, prompt_tokens, completion_tokens,
+                    cost_usd, diagnosis, error_category, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(audit_id, agent) DO UPDATE SET
+                    state=excluded.state,
+                    effort=excluded.effort,
+                    route_label=excluded.route_label,
+                    provider=excluded.provider,
+                    model=excluded.model,
+                    files_assigned=excluded.files_assigned,
+                    attempts=excluded.attempts,
+                    prompt_tokens=excluded.prompt_tokens,
+                    completion_tokens=excluded.completion_tokens,
+                    cost_usd=excluded.cost_usd,
+                    diagnosis=excluded.diagnosis,
+                    error_category=excluded.error_category,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    audit_id,
+                    agent,
+                    state,
+                    effort,
+                    route_label,
+                    provider,
+                    model,
+                    files_assigned,
+                    attempts,
+                    prompt_tokens,
+                    completion_tokens,
+                    cost_usd,
+                    diagnosis,
+                    error_category,
+                    now,
+                ),
+            )
+
+    def list_audit_agent_runs(self, audit_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM audit_agent_runs WHERE audit_id=? ORDER BY agent ASC",
+                (audit_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def audit_usage_totals(self, audit_id: str) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                    COALESCE(SUM(COALESCE(cost_usd, 0.0)), 0.0) AS cost_usd
+                FROM audit_agent_runs
+                WHERE audit_id=?
+                """,
+                (audit_id,),
+            ).fetchone()
+            return {
+                "prompt_tokens": int(row["prompt_tokens"] or 0),
+                "completion_tokens": int(row["completion_tokens"] or 0),
+                "total_tokens": int((row["prompt_tokens"] or 0) + (row["completion_tokens"] or 0)),
+                "cost_usd": float(row["cost_usd"] or 0.0),
+            }
+
+    def save_audit_finding(self, audit_id: str, finding: dict[str, Any]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO audit_findings (
+                    audit_id, finding_id, agent, category, severity, path, line,
+                    evidence, reproduction, consequence, proposed_fix,
+                    patch_sha256, patch_files_json, patch_outputs_json,
+                    test_id, validation_status, validation_json,
+                    decision, resolution
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'open')
+                ON CONFLICT(audit_id, finding_id) DO UPDATE SET
+                    category=excluded.category,
+                    severity=excluded.severity,
+                    evidence=excluded.evidence,
+                    reproduction=excluded.reproduction,
+                    consequence=excluded.consequence,
+                    proposed_fix=excluded.proposed_fix,
+                    patch_sha256=excluded.patch_sha256,
+                    patch_files_json=excluded.patch_files_json,
+                    patch_outputs_json=excluded.patch_outputs_json,
+                    test_id=excluded.test_id,
+                    validation_status=excluded.validation_status,
+                    validation_json=excluded.validation_json
+                """,
+                (
+                    audit_id,
+                    finding["id"],
+                    finding["agent"],
+                    finding.get("category", "quality"),
+                    finding.get("severity", "medium"),
+                    finding["path"],
+                    int(finding["line"]),
+                    finding["evidence"],
+                    finding.get("reproduction", ""),
+                    finding.get("consequence", ""),
+                    finding.get("proposed_fix", ""),
+                    finding.get("patch_sha256", ""),
+                    json.dumps(finding.get("patch_files", [])),
+                    json.dumps(finding.get("patch_outputs", {})),
+                    finding.get("test_id", ""),
+                    finding.get("validation", "unverified"),
+                    json.dumps(finding.get("validation_detail", {})),
+                ),
+            )
+
+    def list_audit_findings(self, audit_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT f.*, r.commit_sha AS reviewed_sha
+                FROM audit_findings f
+                JOIN audit_runs r ON f.audit_id = r.audit_id
+                WHERE f.audit_id=?
+                ORDER BY f.finding_id ASC
+                """,
+                (audit_id,),
+            ).fetchall()
+            return [self._hydrate_audit_finding(dict(r)) for r in rows]
+
+    def get_audit_finding(self, audit_id: str, finding_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT f.*, r.commit_sha AS reviewed_sha
+                FROM audit_findings f
+                JOIN audit_runs r ON f.audit_id = r.audit_id
+                WHERE f.audit_id=? AND f.finding_id=?
+                """,
+                (audit_id, finding_id),
+            ).fetchone()
+            return self._hydrate_audit_finding(dict(row)) if row else None
+
+    def record_audit_decision(
+        self,
+        audit_id: str,
+        finding_id: str,
+        *,
+        decision: str,
+        resolution: str,
+        reason: str,
+        actor: str,
+        evidence: str = "",
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT finding_id FROM audit_findings WHERE audit_id=? AND finding_id=?",
+                    (audit_id, finding_id),
+                ).fetchone()
+                if row is None:
+                    raise ConfigError(f"Finding {finding_id!r} not found in audit {audit_id!r}")
+                conn.execute(
+                    """
+                    UPDATE audit_findings
+                    SET decision=?, resolution=?, decision_reason=?, decision_actor=?,
+                        decision_at=?, resolution_evidence=?
+                    WHERE audit_id=? AND finding_id=?
+                    """,
+                    (
+                        decision,
+                        resolution,
+                        reason,
+                        actor,
+                        now,
+                        evidence,
+                        audit_id,
+                        finding_id,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO audit_dispositions_log (
+                        created_at, audit_id, finding_id, action, actor, detail_json
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        now,
+                        audit_id,
+                        finding_id,
+                        decision,
+                        actor,
+                        json.dumps({"reason": reason, "resolution": resolution, "evidence": evidence, **(extra or {})}),
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        found = self.get_audit_finding(audit_id, finding_id)
+        assert found is not None
+        return found
+
+    @staticmethod
+    def _hydrate_audit_finding(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "schema": SCHEMA_VERSION,
+            "audit_id": row["audit_id"],
+            "id": row["finding_id"],
+            "reviewed_sha": row.get("reviewed_sha", ""),
+            "agent": row["agent"],
+            "role": row["agent"],
+            "category": row["category"],
+            "severity": row["severity"],
+            "path": row["path"],
+            "line": row["line"],
+            "evidence": row["evidence"],
+            "reproduction": row["reproduction"],
+            "consequence": row["consequence"],
+            "proposed_fix": row["proposed_fix"],
+            "patch_sha256": row["patch_sha256"],
+            "patch_files": json.loads(row["patch_files_json"] or "[]"),
+            "patch_outputs": json.loads(row["patch_outputs_json"] or "{}"),
+            "test_id": row["test_id"],
+            "validation": row["validation_status"],
+            "validation_detail": json.loads(row["validation_json"] or "{}"),
+            "decision": row["decision"],
+            "resolution": row["resolution"],
+            "decision_reason": row["decision_reason"],
+            "decision_actor": row["decision_actor"],
+            "decision_at": row["decision_at"],
+            "resolution_evidence": row["resolution_evidence"],
+        }
 
     @staticmethod
     def _hydrate_finding(row: dict[str, Any]) -> dict[str, Any]:

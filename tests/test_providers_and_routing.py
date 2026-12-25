@@ -134,10 +134,10 @@ def test_fallback_cooldown_and_provider_family_swap(monkeypatch, tmp_path: Path)
     assert resp1.adapter == "anthropic"
     assert resp1.model == "claude-sonnet-4"
 
-    # Second call skips A because it is in cooldown, tries B then C
+    # Second call skips A (429 cooldown) and B (5xx circuit-breaker cooldown), goes straight to C
     resp2 = router.invoke("security", "s2", [{"role": "user", "content": "x"}], external_approved=True)
     assert resp2.adapter == "anthropic"
-    assert calls == ["gpt-5.4", "deepseek/deepseek-r1", "claude-sonnet-4", "deepseek/deepseek-r1", "claude-sonnet-4"]
+    assert calls == ["gpt-5.4", "deepseek/deepseek-r1", "claude-sonnet-4", "claude-sonnet-4"]
 
 
 def test_auth_error_does_not_silently_fallback_and_unexpected_provider_rejected(monkeypatch):

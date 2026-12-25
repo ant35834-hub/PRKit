@@ -31,9 +31,12 @@ SAFE_REL_PATH_RE = re.compile(r"^[A-Za-z0-9_./-]{1,240}$")
 SAFE_IMAGE_RE = re.compile(r"^[a-z0-9._/-]+@sha256:[a-f0-9]{64}$")
 
 SUPPORTED_ADAPTERS = frozenset(
-    {"openai", "openrouter", "anthropic", "opencode_go", "local", "mock"}
+    {"openai", "openrouter", "anthropic", "gemini", "opencode_go", "openai_compatible", "local", "mock"}
 )
-VALID_EFFORTS = frozenset({"high"})
+VALID_EFFORTS = frozenset({"low", "medium", "high", "max"})
+VALID_PR_TRIGGERS = frozenset({"always", "paths", "manual"})
+VALID_AGENT_MODES = frozenset({"fast_diff", "agentic_sandbox"})
+SAFE_SCHEDULE_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,8 @@ class RouteConfig:
     reported: str = ""
     thinking: bool = False
     service_tier: str = ""
+    effort: str = ""
+    allow_remote_private: bool = False
     aliases: tuple[str, ...] = ()
     input_cost_per_mtok: float | None = None
     output_cost_per_mtok: float | None = None
@@ -68,6 +73,7 @@ class ProfilesConfig:
     lookup_max_chars: int = 24_000
     diff_max_chars: int = 120_000
     lookup_rounds: int = 1
+    default_profile: str = ""
 
 
 @dataclass(frozen=True)
@@ -92,6 +98,7 @@ class RepoEnrollment:
     required_jobs: tuple[str, ...] = ()
     trusted_runners: dict[str, tuple[str, ...]] = field(default_factory=dict)
     sandbox_enabled: bool = False
+    allow_ambient_env_github_token: bool = False
     state_dir: str = ""
 
     @property
@@ -110,6 +117,52 @@ class SuiteConfig:
 
 
 @dataclass(frozen=True)
+class TestProfileConfig:
+    id: str
+    command: tuple[str, ...]
+    image: str = ""
+    timeout_s: int = 300
+    memory: str = "2g"
+    cpus: str = "2"
+    pids_limit: int = 256
+    tmpfs_work: str = "512m"
+    tmpfs_tmp: str = "128m"
+
+
+@dataclass(frozen=True)
+class AgentConfig:
+    name: str
+    role: str = ""
+    goal: str = ""
+    instructions: str = ""
+    effort: str = ""
+    profile: str = ""
+    mode: str = "fast_diff"
+    max_turns: int = 8
+    test_profiles: tuple[str, ...] = ()
+    guides: tuple[str, ...] = ()
+    paths: tuple[str, ...] = ()
+    exclude_paths: tuple[str, ...] = ()
+    pr_trigger: str = "manual"
+    audit_enabled: bool = True
+    max_findings: int = 0
+
+
+@dataclass(frozen=True)
+class AuditConfig:
+    schedule_utc: str = "02:00"
+    report_dir: str = "audits"
+    report_filename_format: str = "{day:02d}-{month:02d}-{year}-codebase-audit.md"
+    agents: tuple[str, ...] = ()
+    max_usd_per_audit: float = 0.0
+    max_tokens_per_audit: int = 0
+    max_files_per_agent: int = 0
+    max_chars_per_agent: int = 0
+    lookup_rounds: int = 2
+    guide_max_chars: int = 0
+
+
+@dataclass(frozen=True)
 class ProjectManifest:
     schema: int
     base: str
@@ -117,8 +170,26 @@ class ProjectManifest:
     automatic_roles: tuple[str, ...] = ("security", "integration")
     recovery_paths: tuple[str, ...] = ()
     guides: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    agents: dict[str, AgentConfig] = field(default_factory=dict)
+    audit: AuditConfig = field(default_factory=AuditConfig)
+    test_profiles: dict[str, TestProfileConfig] = field(default_factory=dict)
     pool: str = ""
     suites: tuple[SuiteConfig, ...] = ()
+
+    def get_agent(self, name: str) -> AgentConfig | None:
+        return self.agents.get(name)
+
+    def effective_guides(self, role_name: str) -> tuple[str, ...]:
+        seen: list[str] = []
+        for p in self.guides.get(role_name, ()):
+            if p not in seen:
+                seen.append(p)
+        agent = self.agents.get(role_name)
+        if agent:
+            for p in agent.guides:
+                if p not in seen:
+                    seen.append(p)
+        return tuple(seen)
 
 
 def load_toml(path: Path) -> dict[str, Any]:
@@ -131,9 +202,9 @@ def load_toml(path: Path) -> dict[str, Any]:
 
 
 def parse_profiles(data: dict[str, Any]) -> ProfilesConfig:
-    effort = data.get("effort", "high")
+    effort = str(data.get("effort", "high")).lower()
     if effort not in VALID_EFFORTS:
-        raise ConfigError("effort must be 'high'")
+        raise ConfigError(f"effort must be one of {sorted(VALID_EFFORTS)}")
     workers = data.get("workers", 3)
     timeout = data.get("timeout", 420)
     cooldown = data.get("cooldown", 300)
@@ -145,40 +216,57 @@ def parse_profiles(data: dict[str, Any]) -> ProfilesConfig:
     diff_max_chars = data.get("diff_max_chars", 120_000)
     lookup_rounds = data.get("lookup_rounds", 1)
 
-    if not (isinstance(workers, int) and 1 <= workers <= 6):
-        raise ConfigError("workers must be an integer between 1 and 6")
-    if not (isinstance(timeout, int) and 1 <= timeout <= 600):
-        raise ConfigError("timeout must be between 1 and 600 seconds")
-    if not (isinstance(cooldown, int) and 0 <= cooldown <= 3600):
-        raise ConfigError("cooldown must be between 0 and 3600 seconds")
-    if not (isinstance(max_tokens, int) and 256 <= max_tokens <= 131072):
-        raise ConfigError("max_tokens must be between 256 and 131072")
-    if not (isinstance(lookup_lines, int) and 10 <= lookup_lines <= 1000):
-        raise ConfigError("lookup_lines must be between 10 and 1000")
-    if not (isinstance(max_lookups, int) and 1 <= max_lookups <= 32):
-        raise ConfigError("max_lookups must be between 1 and 32")
-    if not (isinstance(lookup_max_chars, int) and 2000 <= lookup_max_chars <= 250_000):
-        raise ConfigError("lookup_max_chars must be between 2000 and 250000")
-    if not (isinstance(diff_max_chars, int) and 4000 <= diff_max_chars <= 500_000):
-        raise ConfigError("diff_max_chars must be between 4000 and 500000")
-    if not (isinstance(lookup_rounds, int) and 0 <= lookup_rounds <= 3):
-        raise ConfigError("lookup_rounds must be between 0 and 3")
+    if not (isinstance(workers, int) and workers >= 1):
+        raise ConfigError("workers must be a positive integer")
+    if not (isinstance(timeout, int) and timeout >= 1):
+        raise ConfigError("timeout must be a positive integer (seconds)")
+    if not (isinstance(cooldown, int) and cooldown >= 0):
+        raise ConfigError("cooldown must be a non-negative integer (seconds)")
+    if not (isinstance(max_tokens, int) and max_tokens >= 256):
+        raise ConfigError("max_tokens must be at least 256")
+    if not (isinstance(lookup_lines, int) and lookup_lines >= 10):
+        raise ConfigError("lookup_lines must be at least 10")
+    if not (isinstance(max_lookups, int) and max_lookups >= 1):
+        raise ConfigError("max_lookups must be at least 1")
+    if not (isinstance(lookup_max_chars, int) and (lookup_max_chars == 0 or lookup_max_chars >= 1000)):
+        raise ConfigError("lookup_max_chars must be 0 (unlimited) or >= 1000")
+    if not (isinstance(diff_max_chars, int) and (diff_max_chars == 0 or diff_max_chars >= 1000)):
+        raise ConfigError("diff_max_chars must be 0 (unlimited) or >= 1000")
+    if not (isinstance(lookup_rounds, int) and lookup_rounds >= 0):
+        raise ConfigError("lookup_rounds must be a non-negative integer")
 
+    reserved_keys = {
+        "effort", "workers", "timeout", "cooldown", "max_tokens", "strict_precision",
+        "lookup_lines", "max_lookups", "lookup_max_chars", "diff_max_chars", "lookup_rounds",
+        "roles", "images", "default_profile",
+    }
     raw_roles = data.get("roles")
-    if not isinstance(raw_roles, dict) or not raw_roles:
-        raise ConfigError("profiles.toml requires a [roles] mapping")
     roles: dict[str, str] = {}
-    for role_name, profile_name in raw_roles.items():
-        if not SAFE_ID_RE.fullmatch(role_name) or not isinstance(profile_name, str) or not SAFE_ID_RE.fullmatch(profile_name):
-            raise ConfigError(f"Invalid role/profile mapping: {role_name} -> {profile_name}")
-        roles[role_name] = profile_name
+    if raw_roles is not None:
+        if not isinstance(raw_roles, dict):
+            raise ConfigError("profiles.toml [roles] must be a mapping")
+        for role_name, profile_name in raw_roles.items():
+            if not SAFE_ID_RE.fullmatch(role_name) or not isinstance(profile_name, str) or not SAFE_ID_RE.fullmatch(profile_name):
+                raise ConfigError(f"Invalid role/profile mapping: {role_name} -> {profile_name}")
+            roles[role_name] = profile_name
+
+    # Discover all profile arrays (both referenced by [roles] and standalone profiles for custom agents)
+    profile_names: list[str] = list(dict.fromkeys(roles.values()))
+    for key, val in data.items():
+        if key in reserved_keys:
+            continue
+        if isinstance(val, list) and SAFE_ID_RE.fullmatch(key) and key not in profile_names:
+            profile_names.append(key)
+
+    if not profile_names:
+        raise ConfigError("profiles.toml requires at least one profile (e.g. [[standard]])")
 
     profiles: dict[str, tuple[RouteConfig, ...]] = {}
     seen_names: dict[str, RouteConfig] = {}
-    for profile_name in set(roles.values()):
+    for profile_name in profile_names:
         raw_routes = data.get(profile_name)
-        if not isinstance(raw_routes, list) or not (1 <= len(raw_routes) <= 8):
-            raise ConfigError(f"Profile {profile_name!r} must define 1-8 routes")
+        if not isinstance(raw_routes, list) or not raw_routes:
+            raise ConfigError(f"Profile {profile_name!r} must define at least 1 route")
         parsed: list[RouteConfig] = []
         for item in raw_routes:
             if not isinstance(item, dict):
@@ -196,6 +284,9 @@ def parse_profiles(data: dict[str, Any]) -> ProfilesConfig:
             reported = str(item.get("reported", ""))
             if adapter == "openrouter" and endpoint and not reported:
                 raise ConfigError(f"OpenRouter pinned route {name!r} requires 'reported' provider name")
+            route_effort = str(item.get("effort", "")).lower()
+            if route_effort and route_effort not in VALID_EFFORTS:
+                raise ConfigError(f"Invalid effort {route_effort!r} on route {name!r}")
             route = RouteConfig(
                 name=name,
                 adapter=adapter,
@@ -206,6 +297,8 @@ def parse_profiles(data: dict[str, Any]) -> ProfilesConfig:
                 reported=reported,
                 thinking=bool(item.get("thinking", False)),
                 service_tier=str(item.get("service_tier", "")),
+                effort=route_effort,
+                allow_remote_private=bool(item.get("allow_remote_private", False)),
                 aliases=tuple(str(a) for a in item.get("aliases", [])),
                 input_cost_per_mtok=item.get("input_cost_per_mtok"),
                 output_cost_per_mtok=item.get("output_cost_per_mtok"),
@@ -215,6 +308,15 @@ def parse_profiles(data: dict[str, Any]) -> ProfilesConfig:
             seen_names[name] = route
             parsed.append(route)
         profiles[profile_name] = tuple(parsed)
+
+    default_profile = str(data.get("default_profile", ""))
+    if default_profile:
+        if default_profile not in profiles:
+            raise ConfigError(f"default_profile {default_profile!r} is not defined in profiles.toml")
+    elif "standard" in profiles:
+        default_profile = "standard"
+    else:
+        default_profile = profile_names[0]
 
     images: dict[str, str] = {}
     raw_images = data.get("images", {})
@@ -239,6 +341,7 @@ def parse_profiles(data: dict[str, Any]) -> ProfilesConfig:
         lookup_max_chars=lookup_max_chars,
         diff_max_chars=diff_max_chars,
         lookup_rounds=lookup_rounds,
+        default_profile=default_profile,
     )
 
 
@@ -298,6 +401,7 @@ def parse_registry(data: dict[str, Any]) -> dict[tuple[str, int, int], RepoEnrol
             required_jobs=tuple(str(j) for j in item.get("required_jobs", [])),
             trusted_runners=trusted_runners,
             sandbox_enabled=bool(item.get("sandbox_enabled", False)),
+            allow_ambient_env_github_token=bool(item.get("allow_ambient_env_github_token", False)),
             state_dir=str(item.get("state_dir", "")),
         )
         if entry.key in entries:
@@ -343,6 +447,22 @@ def find_enrollment(
     return entry
 
 
+def _validate_glob_list(raw: Any, label: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ConfigError(f"{label} must be a list of path/glob strings")
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip() or len(item) > 240:
+            raise ConfigError(f"Invalid pattern in {label}: {item!r}")
+        norm = item.strip().replace("\\", "/")
+        if norm.startswith("/") or ".." in norm.split("/"):
+            raise ConfigError(f"Unsafe path pattern in {label}: {item!r}")
+        out.append(norm)
+    return tuple(out)
+
+
 def parse_project_manifest(
     data: dict[str, Any],
     *,
@@ -379,6 +499,138 @@ def parse_project_manifest(
             validated_paths.append(p)
         guides[role_name] = tuple(validated_paths)
 
+    agents: dict[str, AgentConfig] = {}
+    raw_agents = data.get("agents", {})
+    if raw_agents is not None:
+        if not isinstance(raw_agents, dict):
+            raise ConfigError("[agents] must be a table of named agent definitions")
+        for agent_name, raw_cfg in raw_agents.items():
+            if not SAFE_ID_RE.fullmatch(agent_name) or not isinstance(raw_cfg, dict):
+                raise ConfigError(f"Invalid agent definition: {agent_name!r}")
+            a_effort = str(raw_cfg.get("effort", "")).lower()
+            if a_effort and a_effort not in VALID_EFFORTS:
+                raise ConfigError(f"Invalid effort {a_effort!r} on agent {agent_name!r}")
+            a_profile = str(raw_cfg.get("profile", ""))
+            if a_profile and not SAFE_ID_RE.fullmatch(a_profile):
+                raise ConfigError(f"Invalid profile {a_profile!r} on agent {agent_name!r}")
+            a_trigger = str(raw_cfg.get("pr_trigger", "manual")).lower()
+            if a_trigger not in VALID_PR_TRIGGERS:
+                raise ConfigError(f"Invalid pr_trigger {a_trigger!r} on agent {agent_name!r}")
+            a_guides_raw = raw_cfg.get("guides", [])
+            if not isinstance(a_guides_raw, list):
+                raise ConfigError(f"guides for agent {agent_name!r} must be a list")
+            a_guides: list[str] = []
+            for p in a_guides_raw:
+                if not isinstance(p, str) or not p.strip() or p.startswith("/") or ".." in p.replace("\\", "/").split("/") or is_private_path(p):
+                    raise ConfigError(f"Unsafe or disallowed guide path on agent {agent_name!r}: {p!r}")
+                a_guides.append(p.strip().replace("\\", "/"))
+            a_paths = _validate_glob_list(raw_cfg.get("paths", []), f"agents.{agent_name}.paths")
+            a_excludes = _validate_glob_list(raw_cfg.get("exclude_paths", []), f"agents.{agent_name}.exclude_paths")
+            a_max_findings = raw_cfg.get("max_findings", 0)
+            if not isinstance(a_max_findings, int) or a_max_findings < 0:
+                raise ConfigError(f"max_findings for agent {agent_name!r} must be >= 0 (0 = unlimited)")
+            a_mode = str(raw_cfg.get("mode", "fast_diff")).lower()
+            if a_mode not in VALID_AGENT_MODES:
+                raise ConfigError(f"Invalid mode {a_mode!r} on agent {agent_name!r}; expected {sorted(VALID_AGENT_MODES)}")
+            a_max_turns = raw_cfg.get("max_turns", 8)
+            if not isinstance(a_max_turns, int) or a_max_turns < 1:
+                raise ConfigError(f"max_turns for agent {agent_name!r} must be >= 1")
+            a_test_profiles_raw = raw_cfg.get("test_profiles", [])
+            if not isinstance(a_test_profiles_raw, list) or any(not isinstance(tp, str) or not SAFE_ID_RE.fullmatch(tp) for tp in a_test_profiles_raw):
+                raise ConfigError(f"test_profiles for agent {agent_name!r} must be a list of valid profile IDs")
+            agents[agent_name] = AgentConfig(
+                name=agent_name,
+                role=str(raw_cfg.get("role", "")).strip(),
+                goal=str(raw_cfg.get("goal", "")).strip(),
+                instructions=str(raw_cfg.get("instructions", "")).strip(),
+                effort=a_effort,
+                profile=a_profile,
+                mode=a_mode,
+                max_turns=a_max_turns,
+                test_profiles=tuple(a_test_profiles_raw),
+                guides=tuple(a_guides),
+                paths=a_paths,
+                exclude_paths=a_excludes,
+                pr_trigger=a_trigger,
+                audit_enabled=bool(raw_cfg.get("audit_enabled", True)),
+                max_findings=a_max_findings,
+            )
+
+    test_profiles: dict[str, TestProfileConfig] = {}
+    raw_test_profiles = data.get("test_profiles", {})
+    if raw_test_profiles is not None:
+        if not isinstance(raw_test_profiles, dict):
+            raise ConfigError("[test_profiles] must be a table of named test profiles")
+        for tp_id, tp_cfg in raw_test_profiles.items():
+            if not SAFE_ID_RE.fullmatch(tp_id) or not isinstance(tp_cfg, dict):
+                raise ConfigError(f"Invalid test profile definition: {tp_id!r}")
+            raw_cmd = tp_cfg.get("command")
+            if not isinstance(raw_cmd, list) or not raw_cmd or any(not isinstance(x, str) or not x for x in raw_cmd):
+                raise ConfigError(f"test_profiles.{tp_id}.command must be a non-empty list of strings")
+            tp_image = str(tp_cfg.get("image", ""))
+            if tp_image and not SAFE_IMAGE_RE.fullmatch(tp_image):
+                raise ConfigError(f"test_profiles.{tp_id}.image must be pinned by @sha256 digest")
+            tp_timeout = int(tp_cfg.get("timeout_s", 300))
+            if tp_timeout < 1:
+                raise ConfigError(f"test_profiles.{tp_id}.timeout_s must be >= 1")
+            test_profiles[tp_id] = TestProfileConfig(
+                id=tp_id,
+                command=tuple(raw_cmd),
+                image=tp_image,
+                timeout_s=tp_timeout,
+                memory=str(tp_cfg.get("memory", "2g")),
+                cpus=str(tp_cfg.get("cpus", "2")),
+                pids_limit=int(tp_cfg.get("pids_limit", 256)),
+                tmpfs_work=str(tp_cfg.get("tmpfs_work", "512m")),
+                tmpfs_tmp=str(tp_cfg.get("tmpfs_tmp", "128m")),
+            )
+
+    raw_audit = data.get("audit", {})
+    if raw_audit is None:
+        raw_audit = {}
+    if not isinstance(raw_audit, dict):
+        raise ConfigError("[audit] must be a table")
+    schedule_utc = str(raw_audit.get("schedule_utc", "02:00"))
+    if not SAFE_SCHEDULE_RE.fullmatch(schedule_utc):
+        raise ConfigError(f"Invalid [audit] schedule_utc (expected HH:MM 24h UTC): {schedule_utc!r}")
+    report_dir = str(raw_audit.get("report_dir", "audits")).strip().replace("\\", "/")
+    if not report_dir or report_dir.startswith("/") or ".." in report_dir.split("/") or not SAFE_REL_PATH_RE.fullmatch(report_dir):
+        raise ConfigError(f"Unsafe [audit] report_dir: {report_dir!r}")
+    report_filename_format = str(
+        raw_audit.get("report_filename_format", "{day:02d}-{month:02d}-{year}-codebase-audit.md")
+    ).strip()
+    if not report_filename_format or "/" in report_filename_format or "\\" in report_filename_format or ".." in report_filename_format:
+        raise ConfigError(f"Unsafe [audit] report_filename_format: {report_filename_format!r}")
+    raw_audit_agents = raw_audit.get("agents", [])
+    if not isinstance(raw_audit_agents, list) or any(not isinstance(a, str) or not SAFE_ID_RE.fullmatch(a) for a in raw_audit_agents):
+        raise ConfigError("[audit] agents must be a list of valid agent names")
+    max_usd_per_audit = float(raw_audit.get("max_usd_per_audit", 0.0))
+    max_tokens_per_audit = int(raw_audit.get("max_tokens_per_audit", 0))
+    max_files_per_agent = int(raw_audit.get("max_files_per_agent", 0))
+    max_chars_per_agent = int(raw_audit.get("max_chars_per_agent", 0))
+    audit_lookup_rounds = int(raw_audit.get("lookup_rounds", 2))
+    guide_max_chars = int(raw_audit.get("guide_max_chars", 0))
+    if max_files_per_agent < 0:
+        raise ConfigError("[audit] max_files_per_agent must be >= 0 (0 = unlimited)")
+    if max_chars_per_agent < 0:
+        raise ConfigError("[audit] max_chars_per_agent must be >= 0 (0 = unlimited)")
+    if audit_lookup_rounds < 0:
+        raise ConfigError("[audit] lookup_rounds must be >= 0")
+    if guide_max_chars < 0:
+        raise ConfigError("[audit] guide_max_chars must be >= 0 (0 = unlimited)")
+    audit_cfg = AuditConfig(
+        schedule_utc=schedule_utc,
+        report_dir=report_dir,
+        report_filename_format=report_filename_format,
+        agents=tuple(raw_audit_agents),
+        max_usd_per_audit=max_usd_per_audit,
+        max_tokens_per_audit=max_tokens_per_audit,
+        max_files_per_agent=max_files_per_agent,
+        max_chars_per_agent=max_chars_per_agent,
+        lookup_rounds=audit_lookup_rounds,
+        guide_max_chars=guide_max_chars,
+    )
+
     pool = str(data.get("pool", ""))
     if pool and not SAFE_ID_RE.fullmatch(pool):
         raise ConfigError(f"Invalid runner pool name: {pool!r}")
@@ -402,8 +654,8 @@ def parse_project_manifest(
             raise ConfigError(f"Unsafe suite entry path {entry!r} for suite {sid!r}")
         if Path(entry).suffix.lower() not in (".sh", ".ps1", ".py"):
             raise ConfigError(f"Suite entry {entry!r} must use an allowed script interpreter (.sh, .ps1, .py)")
-        if not isinstance(timeout_min, int) or not (1 <= timeout_min <= 120):
-            raise ConfigError(f"Suite timeout_minutes must be 1..120 for suite {sid!r}")
+        if not isinstance(timeout_min, int) or timeout_min < 1:
+            raise ConfigError(f"Suite timeout_minutes must be >= 1 for suite {sid!r}")
         if any(not SAFE_ID_RE.fullmatch(req) for req in requires):
             raise ConfigError(f"Invalid capability requirement in suite {sid!r}")
         seen_suite_ids.add(sid)
@@ -428,6 +680,9 @@ def parse_project_manifest(
         automatic_roles=tuple(raw_roles),
         recovery_paths=recovery_paths,
         guides=guides,
+        agents=agents,
+        audit=audit_cfg,
+        test_profiles=test_profiles,
         pool=pool,
         suites=tuple(suites),
     )
@@ -492,6 +747,7 @@ def render_project_manifest_toml(
     guides: dict[str, list[str]] | None = None,
     pool: str = "",
     suites: list[dict[str, Any]] | None = None,
+    include_audit: bool = False,
 ) -> str:
     lines = [
         "# PRKit project manifest",
@@ -510,6 +766,31 @@ def render_project_manifest_toml(
         for role, paths in guides.items():
             formatted = ", ".join(f'"{p}"' for p in paths)
             lines.append(f"{role} = [{formatted}]")
+    if include_audit:
+        lines.extend([
+            "",
+            "[audit]",
+            'schedule_utc = "02:00"',
+            'report_dir = "audits"',
+            'report_filename_format = "{day:02d}-{month:02d}-{year}-codebase-audit.md"',
+            'agents = ["security", "integration"]',
+            "",
+            "[agents.security]",
+            'role = "Security Auditor"',
+            'goal = "Identify authorization, isolation, secret handling, and injection defects."',
+            'effort = "high"',
+            'paths = ["src/**"]',
+            'pr_trigger = "always"',
+            "audit_enabled = true",
+            "",
+            "[agents.integration]",
+            'role = "Integration & Maintainability Auditor"',
+            'goal = "Identify bugs, duplicated logic, dead code, and contract mismatches."',
+            'effort = "high"',
+            'paths = ["src/**"]',
+            'pr_trigger = "always"',
+            "audit_enabled = true",
+        ])
     if suites:
         for s in suites:
             lines.append("")

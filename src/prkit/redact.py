@@ -1,41 +1,71 @@
-"""Secret redaction, private path filtering, and untrusted text sanitization."""
+"""Span-level secret redaction, private path filtering, and untrusted text sanitization.
+
+Security invariants:
+- Replaces only secret spans (`[redacted]`) rather than destroying entire code lines,
+  and does not truncate arbitrary long source lines.
+- Blocks actual credential/secret files (`.env`, `*.pem`, `*.key`, `credentials.json`,
+  `.aws/`, `.ssh/`, `kubeconfig`, `*.tfvars`, etc.) without false-positiving on source
+  code files like `credentials.rs` or `auth_token.ts`.
+- Detects real PEM private key blocks (`-----BEGIN ... PRIVATE KEY-----` with key material)
+  without dropping source files that merely reference the string `-----BEGIN` in a regex.
+"""
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 # Split PEM suffix so the detector source itself does not trigger secret scanners.
 PEM_MARKER = "PRIVATE KEY" + "-" * 5
 
+# Actual PEM private key block (header + base64 body) — avoids false positives on code string literals
+PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\r\n]+[A-Za-z0-9+/=\r\n]{32,}"
+)
+
 SENSITIVE_RE = re.compile(
     r"(?i)"
     r"oc_sk_[\w-]{10,}"
-    r"|sk-(?:proj-|ant-|or-v1-)?[a-z0-9_-]{20,}"
+    r"|sk-(?:proj-|ant-|or-v1-|live-|test-)?[a-z0-9_-]{20,}"
+    r"|rk_(?:live|test)_[a-z0-9]{16,}"
     r"|gh[pousr]_\w{20,}"
     r"|github_pat_\w{20,}"
+    r"|xox[baprs]-[a-z0-9-]{16,}"
     r"|AKIA[0-9A-Z]{16}"
-    r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY"
-    r"|(?:password|passwd|api_?key|secret|token|private_?key)\s*[:=]\s*[\"']?[a-z0-9_./+=-]{12,}"
+    r"|AIza[0-9A-Za-z_-]{35}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+    r"|((?:password|passwd|api_?key|secret|token|private_?key)\s*[:=]\s*[\"']?)([a-z0-9_./+=-]{12,})"
 )
 
 RISK_RE = re.compile(
     r"(?i)"
-    r"authorization\s*[:=]"
-    r"|(?:bearer|device)\s+[a-z0-9._-]{12,}"
-    r"|(?:https?|postgres(?:ql)?|mysql|redis|amqp)://[^/\s]+:[^\s@]+@"
-    r"|[\w.+-]+@[\w.-]+\.[a-z]{2,}"
-    r"|[a-z0-9_+/=-]{64,}"
-    r"|(?:api[-_]?key|password|token|secret)[\"']?\s*[:=]\s*[\"']?[^\s,\"']{8,}"
+    r"(authorization\s*[:=]\s*[\"']?)([^\s,\"']{12,})"
+    r"|((?:bearer|device)\s+)([a-z0-9._-]{12,})"
+    r"|((?:https?|postgres(?:ql)?|mysql|redis|amqp)://[^/\s:]+:)([^\s@]+)(@)"
+    r"|((?:api[-_]?key|password|token|secret)[\"']?\s*[:=]\s*[\"']?)([^\s,\"']{12,})"
 )
+
+EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b", re.IGNORECASE)
+
+CODE_SOURCE_EXTS = frozenset({
+    ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+    ".rs", ".go", ".java", ".kt", ".c", ".h", ".cpp", ".hpp",
+    ".cs", ".rb", ".php", ".swift", ".scala", ".zig", ".vue", ".svelte", ".astro",
+})
 
 PRIVATE_PATH_RE = re.compile(
     r"(?i)(?:^|/)(?:"
     r"\.env(?:\.[^/]*)?"
     r"|\.git(?:/|$)"
-    r"|\.npmrc|\.netrc|\.pypirc"
-    r"|.*\.(?:pem|key|pfx|p12|jks|kdbx|sqlite|sqlite3|db|dpapi)"
-    r"|credentials(?:\.[^/]*)?"
+    r"|\.aws(?:/|$)"
+    r"|\.ssh(?:/|$)"
+    r"|\.docker/config\.json"
+    r"|kubeconfig(?:\.[^/]*)?"
+    r"|\.pgpass|\.netrc|\.npmrc|\.pypirc"
+    r"|.*\.(?:pem|key|pfx|p12|jks|kdbx|keystore|sqlite|sqlite3|db|dpapi|tfvars|secret)"
     r"|id_rsa|id_ed25519|id_ecdsa"
-    r"|secrets?\.[^/]*"
+    r"|secrets?\.(?:json|yaml|yml|toml|txt|env|ini|cfg|conf)"
+    r"|credentials(?:\.(?:json|yaml|yml|toml|txt|env|ini|cfg|conf|xml))?"
     r")$"
 )
 
@@ -52,28 +82,72 @@ def is_private_path(path: str, *, exclude_lockfiles: bool = False) -> bool:
     """Return True if a repository-relative path must never be sent to a model."""
     if not path or ".." in path.split("/") or path.startswith("/") or "\\" in path:
         return True
-    if PRIVATE_PATH_RE.search(path) or SENSITIVE_RE.search(path):
-        return True
     if exclude_lockfiles and LOCKFILE_PATH_RE.search(path):
         return True
+    if SENSITIVE_RE.search(path):
+        return True
+    # Source code files (e.g. commands/credentials.rs) are not secret data files unless
+    # they live inside .aws/, .ssh/, .git/ or match sensitive extensions.
+    ext = Path(path).suffix.lower()
+    if ext in CODE_SOURCE_EXTS and not re.search(r"(?i)(?:^|/)\.(?:aws|ssh|git)(?:/|$)", path):
+        return False
+    if PRIVATE_PATH_RE.search(path):
+        return True
     return False
+
+
+def contains_pem_private_key(text: str) -> bool:
+    """Return True only when text contains an actual PEM private key block (header + body)."""
+    if not text or PEM_MARKER not in text:
+        return False
+    return bool(PEM_BLOCK_RE.search(text))
 
 
 def contains_secret(text: str) -> bool:
     """Return True if text matches known secret, credential, or high-risk patterns."""
     if not text:
         return False
-    return bool(PEM_MARKER in text or SENSITIVE_RE.search(text) or RISK_RE.search(text))
+    return bool(contains_pem_private_key(text) or SENSITIVE_RE.search(text) or RISK_RE.search(text))
 
 
-def clean_line(line: str, *, max_len: int = 600) -> str:
-    """Redact secrets, PII, and local user home paths from a single line."""
-    if contains_secret(line):
+def redact_text(text: str) -> str:
+    """Mask only secret spans and local user home paths while preserving surrounding code."""
+    if not text:
+        return ""
+    out = PEM_BLOCK_RE.sub("[redacted-pem]", text)
+
+    def _mask_sensitive(m: re.Match[str]) -> str:
+        if m.group(1) and m.group(2):
+            return f"{m.group(1)}[redacted]"
         return "[redacted]"
-    return HOME_PATH_RE.sub("[home]", line)[:max_len]
+
+    def _mask_risk(m: re.Match[str]) -> str:
+        if m.group(1) and m.group(2):
+            return f"{m.group(1)}[redacted]"
+        if m.group(3) and m.group(4):
+            return f"{m.group(3)}[redacted]"
+        if m.group(5) and m.group(6) and m.group(7):
+            return f"{m.group(5)}[redacted]{m.group(7)}"
+        if m.group(8) and m.group(9):
+            return f"{m.group(8)}[redacted]"
+        return "[redacted]"
+
+    out = SENSITIVE_RE.sub(_mask_sensitive, out)
+    out = RISK_RE.sub(_mask_risk, out)
+    out = EMAIL_RE.sub("[redacted]", out)
+    out = HOME_PATH_RE.sub("[home]", out)
+    return out
 
 
-def scrub_markdown(text: str, *, max_len: int = 800) -> str:
+def clean_line(line: str, *, max_len: int | None = None) -> str:
+    """Span-redact secrets and local home paths from a line without truncating unless requested."""
+    cleaned = redact_text(line)
+    if max_len is not None and max_len > 0:
+        return cleaned[:max_len]
+    return cleaned
+
+
+def scrub_markdown(text: str, *, max_len: int | None = None) -> str:
     """Sanitize model text before placing it in summaries or GitHub comments."""
     flat = " ".join(text.splitlines())
     cleaned = clean_line(flat, max_len=max_len)

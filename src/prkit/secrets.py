@@ -1,24 +1,30 @@
 """OS-protected secret storage and secret reference resolution.
 
 Secrets are never written to git repositories, manifests, logs, or prompts.
+- Windows: Direct Win32 DPAPI (`CryptProtectData` / `CryptUnprotectData`) via `ctypes`
+  with zero subprocess spawning and zero command-line secret exposure.
+- POSIX: Mode-0600 per-user files under `PRKIT_HOME/secrets`.
+
 Supported secret references:
     env:VAR_NAME         Read from process environment variable
     store:SECRET_NAME    Read from PRKit's OS-protected per-user secret store
-    file:/abs/path       Read from a user-managed private key file (checked for existence)
+    file:/abs/path       Read from a user-managed private key file
 """
 from __future__ import annotations
 
 import base64
+import ctypes
+import ctypes.wintypes
 import os
 import re
 import stat
-import subprocess
 import sys
 from pathlib import Path
 
 from prkit.errors import ConfigError
 
 SECRET_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+DPAPI_PREFIX = "dpapi-b64:"
 
 
 def default_data_dir() -> Path:
@@ -35,8 +41,60 @@ def default_data_dir() -> Path:
     return Path.home() / ".local" / "share" / "prkit"
 
 
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [
+        ("cbData", ctypes.wintypes.DWORD),
+        ("pbData", ctypes.POINTER(ctypes.c_char)),
+    ]
+
+
+def _win_dpapi_protect(plaintext: bytes) -> bytes:
+    crypt32 = ctypes.windll.crypt32  # type: ignore[attr-defined]
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    in_buf = ctypes.create_string_buffer(plaintext, len(plaintext))
+    in_blob = _DATA_BLOB(len(plaintext), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_char)))
+    out_blob = _DATA_BLOB()
+    # CRYPTPROTECT_UI_FORBIDDEN = 0x01
+    if not crypt32.CryptProtectData(
+        ctypes.byref(in_blob),
+        None,
+        None,
+        None,
+        None,
+        0x01,
+        ctypes.byref(out_blob),
+    ):
+        raise ConfigError("Win32 DPAPI CryptProtectData failed")
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+def _win_dpapi_unprotect(ciphertext: bytes) -> bytes:
+    crypt32 = ctypes.windll.crypt32  # type: ignore[attr-defined]
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    in_buf = ctypes.create_string_buffer(ciphertext, len(ciphertext))
+    in_blob = _DATA_BLOB(len(ciphertext), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_char)))
+    out_blob = _DATA_BLOB()
+    if not crypt32.CryptUnprotectData(
+        ctypes.byref(in_blob),
+        None,
+        None,
+        None,
+        None,
+        0x01,
+        ctypes.byref(out_blob),
+    ):
+        raise ConfigError("Win32 DPAPI CryptUnprotectData failed")
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
 class SecretStore:
-    """Per-user secret store backed by DPAPI on Windows and mode-0600 files on POSIX."""
+    """Per-user secret store backed by native Win32 DPAPI on Windows and mode-0600 files on POSIX."""
 
     def __init__(self, data_dir: Path | None = None) -> None:
         self.root = (data_dir or default_data_dir()) / "secrets"
@@ -53,6 +111,18 @@ class SecretStore:
 
     def exists(self, name: str) -> bool:
         return self._path(name).exists()
+
+    def list_names(self) -> list[str]:
+        """List stored secret names (never values)."""
+        if not self.root.is_dir():
+            return []
+        suffix = ".dpapi" if sys.platform == "win32" else ".secret"
+        names = [
+            p.name[: -len(suffix)]
+            for p in sorted(self.root.iterdir())
+            if p.is_file() and p.name.endswith(suffix)
+        ]
+        return names
 
     def set(self, name: str, value: str) -> Path:
         if not value or not value.strip():
@@ -113,40 +183,17 @@ class SecretStore:
 
     @staticmethod
     def _dpapi_encrypt(plaintext: str) -> str:
-        b64 = base64.b64encode(plaintext.encode("utf-8")).decode("ascii")
-        script = (
-            "$ErrorActionPreference='Stop';"
-            f"$plain=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}'));"
-            "$sec=ConvertTo-SecureString $plain -AsPlainText -Force;"
-            "ConvertFrom-SecureString $sec"
-        )
-        proc = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if proc.returncode != 0:
-            raise ConfigError("DPAPI encryption failed")
-        return proc.stdout.strip()
+        protected = _win_dpapi_protect(plaintext.encode("utf-8"))
+        return DPAPI_PREFIX + base64.b64encode(protected).decode("ascii")
 
     @staticmethod
     def _dpapi_decrypt(ciphertext: str) -> str:
-        script = (
-            "$ErrorActionPreference='Stop';"
-            "$raw=[Console]::In.ReadToEnd().Trim();"
-            "$sec=ConvertTo-SecureString $raw;"
-            "[Net.NetworkCredential]::new('', $sec).Password"
-        )
-        proc = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-            input=ciphertext,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if proc.returncode != 0:
-            raise ConfigError("DPAPI decryption failed")
-        return proc.stdout.strip()
+        if ciphertext.startswith(DPAPI_PREFIX):
+            raw = base64.b64decode(ciphertext[len(DPAPI_PREFIX) :])
+            return _win_dpapi_unprotect(raw).decode("utf-8")
+        # Backwards-compatibility: legacy PowerShell ConvertFrom-SecureString hex-encoded DPAPI UTF-16LE blob
+        try:
+            raw = bytes.fromhex(ciphertext)
+            return _win_dpapi_unprotect(raw).decode("utf-16-le")
+        except Exception as exc:
+            raise ConfigError("DPAPI decryption failed") from exc

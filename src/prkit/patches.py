@@ -11,46 +11,76 @@ from pathlib import Path
 from typing import Any
 
 from prkit.errors import PatchError
-from prkit.redact import PEM_MARKER, SENSITIVE_RE, is_private_path
+from prkit.redact import SENSITIVE_RE, contains_pem_private_key, is_private_path
 
 ALLOWED_EXTENSIONS = frozenset({
     ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
     ".rs", ".go", ".java", ".kt", ".c", ".h", ".cpp", ".hpp",
-    ".css", ".html", ".sql", ".md", ".txt", ".json", ".toml", ".yaml", ".yml",
+    ".cs", ".rb", ".php", ".swift", ".scala", ".zig",
+    ".vue", ".svelte", ".astro", ".graphql", ".proto",
+    ".sh", ".ps1", ".bat", ".cmd",
+    ".css", ".scss", ".less", ".html", ".xml", ".svg",
+    ".sql", ".md", ".txt", ".json", ".toml", ".yaml", ".yml", ".ini", ".cfg",
 })
 
+ALLOWED_DOTFILES = frozenset({".gitignore", ".gitattributes", ".editorconfig", ".prettierrc", ".eslintrc"})
+
 NEW_TEST_RE = re.compile(
-    r"(^|/)(?:test_[\w-]+\.py|[\w-]+_test\.py|[\w.-]+\.test\.[cm]?[jt]s|[\w.-]+\.spec\.[cm]?[jt]s)$"
+    r"(^|/)(?:"
+    r"test_[\w-]+\.py|[\w-]+_test\.py"
+    r"|[\w.-]+\.(?:test|spec)\.[cm]?[jt]sx?"
+    r"|[\w-]+_test\.go|[\w-]+_test\.rs"
+    r"|[\w-]+Test\.(?:java|kt|cs)"
+    r")$"
 )
 
 SENSITIVE_AUTO_APPLY_RE = re.compile(
-    r"(?i)(?:^|/)(?:\.github/workflows/|\.prkit/|AGENTS\.md$|CLAUDE\.md$|GEMINI\.md$)"
+    r"(?i)(?:^|/)(?:"
+    r"\.github/workflows/|\.gitlab-ci\.yml$|CODEOWNERS$"
+    r"|\.prkit/|\.claude/|\.codex/|\.agent/|\.git/hooks/"
+    r"|AGENTS\.md$|CLAUDE\.md$|GEMINI\.md$"
+    r")"
 )
 
 WINDOWS_RESERVED_RE = re.compile(
     r"(?i)(?:^|/)(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:[./]|$)"
 )
 
+# Allows modern framework paths like Next.js app/[id]/page.tsx, app/(group)/layout.tsx, @slot
+SAFE_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.@()\[\]+-]+$")
+
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def is_safe_patch_path(path: str) -> bool:
-    """Validate a relative file path for safe patch generation and automatic application."""
-    if not isinstance(path, str) or not path or len(path) > 260:
+def is_safe_finding_path(path: str) -> bool:
+    """Validate a relative path for reporting a finding (decoupled from auto-apply restrictions).
+
+    Allows reporting real defects in CI workflows, shell scripts, dotfiles, and framework routes.
+    """
+    if not isinstance(path, str) or not path or "\\" in path or path.startswith("/"):
         return False
-    if not re.fullmatch(r"[\w-]+(?:/[\w-]+)*/[\w.-]+|[\w-][\w.-]*", path, re.ASCII):
-        return False
-    if ".." in path.split("/") or path.startswith("/") or "\\" in path:
-        return False
-    if Path(path).name.startswith("."):
-        return False
-    if Path(path).suffix.lower() not in ALLOWED_EXTENSIONS:
+    parts = path.split("/")
+    if any(not p or p in (".", "..") or not SAFE_PATH_SEGMENT_RE.fullmatch(p) for p in parts):
         return False
     if WINDOWS_RESERVED_RE.search(path):
         return False
-    if is_private_path(path) or SENSITIVE_AUTO_APPLY_RE.search(path):
+    if is_private_path(path):
+        return False
+    return True
+
+
+def is_safe_patch_path(path: str) -> bool:
+    """Validate a relative file path for safe patch generation and automatic application."""
+    if not is_safe_finding_path(path):
+        return False
+    name = Path(path).name
+    if name.startswith(".") and name not in ALLOWED_DOTFILES:
+        return False
+    if name not in ALLOWED_DOTFILES and Path(path).suffix.lower() not in ALLOWED_EXTENSIONS:
+        return False
+    if SENSITIVE_AUTO_APPLY_RE.search(path):
         return False
     return True
 
@@ -59,16 +89,18 @@ def build_patch(
     source: dict[str, str],
     edits: list[dict[str, Any]],
     *,
-    max_edits: int = 12,
-    max_patch_bytes: int = 120_000,
+    max_edits: int | None = None,
+    max_patch_bytes: int | None = None,
 ) -> tuple[bytes, dict[str, str], str]:
     """Construct a unified diff from unique literal edits.
 
     Returns (diff_bytes, changed_files_map, test_id).
     Rejects path traversal, sensitive/workflow paths, secrets, ambiguous matches,
-    and binary or oversized diffs.
+    and binary null bytes. Normalizes CRLF line endings cleanly.
     """
-    if not isinstance(edits, list) or not (1 <= len(edits) <= max_edits):
+    if not isinstance(edits, list) or not edits:
+        raise PatchError("Expected at least 1 edit")
+    if max_edits is not None and len(edits) > max_edits:
         raise PatchError(f"Expected 1-{max_edits} edits")
 
     changed: dict[str, str] = {}
@@ -84,22 +116,27 @@ def build_patch(
             raise PatchError(f"Disallowed or unsafe patch path: {path!r}")
         if not isinstance(old, str) or not isinstance(new, str):
             raise PatchError("Edit 'old' and 'new' must be strings")
-        if "\0" in old or "\0" in new or "\r" in old or "\r" in new:
-            raise PatchError("Binary or CR characters are not allowed in edits")
+        if "\0" in old or "\0" in new:
+            raise PatchError("Binary null characters are not allowed in edits")
 
-        before = changed.get(path, source.get(path, ""))
-        if not old:
+        # Normalize CRLF so Windows-edited files patch cleanly
+        old_norm = old.replace("\r\n", "\n")
+        new_norm = new.replace("\r\n", "\n")
+        raw_before = changed.get(path, source.get(path, ""))
+        before = raw_before.replace("\r\n", "\n")
+
+        if not old_norm:
             if path in source or path in changed or not NEW_TEST_RE.search(path):
                 raise PatchError(f"Empty 'old' is only permitted when creating a new test file: {path!r}")
-            after = new
+            after = new_norm
             if not test_id:
                 test_id = Path(path).stem
         else:
-            if before.count(old) != 1:
+            if before.count(old_norm) != 1:
                 raise PatchError(f"Literal 'old' snippet must match exactly once in {path!r}")
-            after = before.replace(old, new, 1)
+            after = before.replace(old_norm, new_norm, 1)
 
-        if any(PEM_MARKER in v or SENSITIVE_RE.search(v) for v in (path, old, new)):
+        if any(contains_pem_private_key(v) or SENSITIVE_RE.search(v) for v in (path, old_norm, new_norm)):
             raise PatchError("Edit contains secret-like material")
         if before == after:
             raise PatchError(f"Edit produced no change in {path!r}")
@@ -109,7 +146,7 @@ def build_patch(
 
     diff_parts: list[str] = []
     for path, after in sorted(changed.items()):
-        before = source.get(path, "")
+        before = source.get(path, "").replace("\r\n", "\n")
         diff_parts.append(f"diff --git a/{path} b/{path}\n")
         if path not in source:
             diff_parts.append("new file mode 100644\n")
@@ -121,12 +158,12 @@ def build_patch(
             lineterm="\n",
         )
         for line in udiff:
-            if PEM_MARKER in line or SENSITIVE_RE.search(line):
+            if contains_pem_private_key(line) or SENSITIVE_RE.search(line):
                 raise PatchError("Generated diff context contains sensitive material")
             diff_parts.append(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n")
 
     diff_bytes = "".join(diff_parts).encode("utf-8")
-    if len(diff_bytes) > max_patch_bytes:
+    if max_patch_bytes is not None and len(diff_bytes) > max_patch_bytes:
         raise PatchError("Generated patch exceeds maximum size limit")
     return diff_bytes, changed, test_id
 
@@ -138,12 +175,12 @@ def _run_git(repo_dir: Path, *args: str, data: bytes | None = None, env: dict[st
         input=data,
         capture_output=True,
         env=env,
-        timeout=90,
+        timeout=300,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", "replace").strip()
-        raise PatchError(f"git {' '.join(args[:2])} failed: {err[:160]}")
+        raise PatchError(f"git {' '.join(args[:2])} failed: {err[:300]}")
     return proc.stdout
 
 
@@ -161,7 +198,7 @@ def apply_verified_patches(
     """
     branch = _run_git(repo_dir, "branch", "--show-current").decode("utf-8").strip()
     if not allow_base_branch and branch in expected_branch_not:
-        raise PatchError(f"Refusing to apply patch on branch {branch!r}; check out the PR branch first")
+        raise PatchError(f"Refusing to apply patch on branch {branch!r}; check out a working branch first")
 
     head_sha = _run_git(repo_dir, "rev-parse", "HEAD").decode("utf-8").strip()
     touched_paths: set[str] = set()
@@ -217,6 +254,7 @@ def apply_verified_patches(
 
     return {
         "applied": not dry_run,
+        "dry_run": dry_run,
         "head_sha": head_sha,
         "branch": branch,
         "files": sorted(touched_paths),

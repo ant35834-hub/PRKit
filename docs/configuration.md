@@ -33,7 +33,9 @@ token_ref = "env:GITHUB_TOKEN"
 
 ## 2. Model Routing (`<PRKIT_HOME>/profiles.toml`)
 
-The single place where model IDs, adapters, endpoints, and pinned sandbox images live. Changing models requires zero repository or workflow edits.
+The single place where model IDs, adapters, endpoints, effort levels (`low`, `medium`, `high`, `max`), and pinned sandbox images live. Changing models requires zero repository or workflow edits.
+
+Supported adapters: `openai`, `openrouter`, `anthropic`, `opencode_go`, `openai_compatible` (any `https://` or loopback OpenAI-compatible API), `local` (loopback only), and `mock`.
 
 ```toml
 effort = "high"
@@ -88,3 +90,40 @@ integration = ["README.md"]
 ```
 
 Larger guide maps can live in `.prkit/guides.toml`. Operators without repository write access can omit `.prkit/project.toml` entirely and rely on default role guides.
+
+## 4. Custom Agents & Codebase Audits (`[agents.<name>]` and `[audit]`)
+
+Define arbitrary specialist agents in `.prkit/project.toml` with their own role, goal, instructions, documentation (`guides`), code scopes (`paths` / `exclude_paths`), `effort` (`low`/`medium`/`high`/`max`), and route `profile`. These definitions apply to **both** PR reviews (via `pr_trigger = "always" | "paths" | "manual"`) and read-only codebase audits (`prkit audit run`).
+
+```toml
+[audit]
+schedule_utc = "02:00"
+report_dir = "audits"
+report_filename_format = "{day:02d}-{month:02d}-{year}-codebase-audit.md"
+agents = ["backend", "frontend"]
+lookup_rounds = 2
+
+[agents.backend]
+role = "Backend & Security Auditor"
+goal = "Find auth leaks, race conditions, and data integrity bugs."
+instructions = "Verify tenant boundaries and check error handling."
+effort = "max"
+profile = "standard"
+guides = ["docs/architecture.md", "SECURITY.md"]
+paths = ["server/**", "api/**"]
+exclude_paths = ["**/*.test.*"]
+pr_trigger = "paths"
+audit_enabled = true
+max_findings = 10
+```
+
+Run a read-only audit, inspect findings, and explicitly approve/apply, modify, or reject patches:
+
+```bash
+prkit audit run --approve-external
+prkit audit list --audit latest --json
+prkit audit show --audit latest --finding A-backend-1 --json
+prkit audit accept --audit latest --finding A-backend-1 --apply
+prkit audit reject --audit latest --finding A-backend-2 --reason "False positive"
+prkit audit schedule --time 02:00 --json
+```
