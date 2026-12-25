@@ -100,3 +100,33 @@ def test_sqlite_multi_repo_collision_isolation_leases_and_budgets(tmp_path: Path
     store.upsert_role_run(repo_b, 12, "initial", "security", state="failed", billing_uncertain=True)
     with pytest.raises(BudgetExceededError, match="uncertain"):
         store.check_budget(repo_b, 12, max_usd=10.0, max_tokens=500_000)
+
+
+def test_profiles_configurable_context_bounds():
+    from prkit.config import parse_profiles
+    cfg = parse_profiles({
+        "effort": "high",
+        "workers": 2,
+        "timeout": 120,
+        "cooldown": 60,
+        "max_tokens": 8192,
+        "lookup_lines": 200,
+        "max_lookups": 16,
+        "lookup_max_chars": 64000,
+        "diff_max_chars": 200000,
+        "lookup_rounds": 2,
+        "roles": {"security": "standard"},
+        "standard": [{"name": "m", "adapter": "mock", "model": "mock-1"}],
+    })
+    assert cfg.lookup_lines == 200
+    assert cfg.max_lookups == 16
+    assert cfg.lookup_max_chars == 64000
+    assert cfg.diff_max_chars == 200000
+    assert cfg.lookup_rounds == 2
+    with pytest.raises(ConfigError, match="lookup_lines"):
+        parse_profiles({
+            "effort": "high",
+            "lookup_lines": 5,
+            "roles": {"security": "standard"},
+            "standard": [{"name": "m", "adapter": "mock", "model": "mock-1"}],
+        })

@@ -62,6 +62,11 @@ class ProfilesConfig:
     roles: dict[str, str]
     profiles: dict[str, tuple[RouteConfig, ...]]
     images: dict[str, str] = field(default_factory=dict)
+    lookup_lines: int = 85
+    max_lookups: int = 8
+    lookup_max_chars: int = 24_000
+    diff_max_chars: int = 120_000
+    lookup_rounds: int = 1
 
 
 @dataclass(frozen=True)
@@ -133,6 +138,11 @@ def parse_profiles(data: dict[str, Any]) -> ProfilesConfig:
     cooldown = data.get("cooldown", 300)
     max_tokens = data.get("max_tokens", 16384)
     strict_precision = bool(data.get("strict_precision", False))
+    lookup_lines = data.get("lookup_lines", 85)
+    max_lookups = data.get("max_lookups", 8)
+    lookup_max_chars = data.get("lookup_max_chars", 24_000)
+    diff_max_chars = data.get("diff_max_chars", 120_000)
+    lookup_rounds = data.get("lookup_rounds", 1)
 
     if not (isinstance(workers, int) and 1 <= workers <= 6):
         raise ConfigError("workers must be an integer between 1 and 6")
@@ -142,6 +152,16 @@ def parse_profiles(data: dict[str, Any]) -> ProfilesConfig:
         raise ConfigError("cooldown must be between 0 and 3600 seconds")
     if not (isinstance(max_tokens, int) and 256 <= max_tokens <= 131072):
         raise ConfigError("max_tokens must be between 256 and 131072")
+    if not (isinstance(lookup_lines, int) and 10 <= lookup_lines <= 1000):
+        raise ConfigError("lookup_lines must be between 10 and 1000")
+    if not (isinstance(max_lookups, int) and 1 <= max_lookups <= 32):
+        raise ConfigError("max_lookups must be between 1 and 32")
+    if not (isinstance(lookup_max_chars, int) and 2000 <= lookup_max_chars <= 250_000):
+        raise ConfigError("lookup_max_chars must be between 2000 and 250000")
+    if not (isinstance(diff_max_chars, int) and 4000 <= diff_max_chars <= 500_000):
+        raise ConfigError("diff_max_chars must be between 4000 and 500000")
+    if not (isinstance(lookup_rounds, int) and 0 <= lookup_rounds <= 3):
+        raise ConfigError("lookup_rounds must be between 0 and 3")
 
     raw_roles = data.get("roles")
     if not isinstance(raw_roles, dict) or not raw_roles:
@@ -212,6 +232,11 @@ def parse_profiles(data: dict[str, Any]) -> ProfilesConfig:
         roles=roles,
         profiles=profiles,
         images=images,
+        lookup_lines=lookup_lines,
+        max_lookups=max_lookups,
+        lookup_max_chars=lookup_max_chars,
+        diff_max_chars=diff_max_chars,
+        lookup_rounds=lookup_rounds,
     )
 
 

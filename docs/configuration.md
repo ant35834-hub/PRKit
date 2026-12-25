@@ -42,6 +42,12 @@ timeout = 420
 cooldown = 300
 max_tokens = 16384
 strict_precision = false
+# Optional context & lookup bounds (defaults shown):
+lookup_lines = 85
+max_lookups = 8
+lookup_max_chars = 24000
+diff_max_chars = 120000
+lookup_rounds = 1
 
 [roles]
 security = "standard"

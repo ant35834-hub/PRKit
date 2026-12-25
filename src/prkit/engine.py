@@ -139,7 +139,7 @@ class ReviewEngine:
 
         try:
             files = self.github.list_pr_files(enrollment.full_name, pr_number)
-            diff_text, allowed_lines, omitted_files = prepare_diff(files)
+            diff_text, allowed_lines, omitted_files = prepare_diff(files, max_chars=self.profiles.diff_max_chars)
             if not diff_text:
                 raise PolicyError("PR diff is empty or all changed files were excluded by privacy filters")
 
@@ -173,12 +173,15 @@ class ReviewEngine:
                     base_snapshot=base_snapshot,
                     guide_paths=guide_paths,
                     focus=effective_focus,
+                    lookup_lines=self.profiles.lookup_lines,
+                    max_lookups=self.profiles.max_lookups,
+                    lookup_max_chars=self.profiles.lookup_max_chars,
                 )
                 session_id = f"prkit-{enrollment.repo_id}-{pr_number}-{request_id}-{role}"
                 attempts = 0
                 final_resp: ProviderResponse | None = None
 
-                for step in range(2):
+                for step in range(self.profiles.lookup_rounds + 1):
                     attempts += 1
                     try:
                         resp = self.router.invoke(
@@ -202,8 +205,14 @@ class ReviewEngine:
                         raise
 
                     parsed = resp.parsed
-                    if step == 0 and isinstance(parsed.get("lookups"), list):
-                        retrieved = safe_lookup(source_lines, parsed["lookups"])
+                    if step < self.profiles.lookup_rounds and isinstance(parsed.get("lookups"), list):
+                        retrieved = safe_lookup(
+                            source_lines,
+                            parsed["lookups"],
+                            max_queries=self.profiles.max_lookups,
+                            window_lines=self.profiles.lookup_lines,
+                            max_chars=self.profiles.lookup_max_chars,
+                        )
                         messages.append({"role": "assistant", "content": json.dumps(parsed)})
                         messages.append({
                             "role": "user",

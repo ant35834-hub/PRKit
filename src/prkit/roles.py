@@ -111,10 +111,17 @@ def prepare_diff(
     return "\n".join(chunks), allowed, omitted
 
 
-def safe_lookup(source_lines: dict[str, list[str]], requests: list[Any], *, max_chars: int = 24_000) -> str:
+def safe_lookup(
+    source_lines: dict[str, list[str]],
+    requests: list[Any],
+    *,
+    max_queries: int = 8,
+    window_lines: int = 85,
+    max_chars: int = 24_000,
+) -> str:
     """Execute bounded read-only dictionary/substring lookups against an in-memory snapshot."""
     result: dict[str, Any] = {}
-    for query in requests[:8]:
+    for query in requests[:max_queries]:
         if not isinstance(query, dict):
             continue
         path = query.get("file", "")
@@ -127,7 +134,7 @@ def safe_lookup(source_lines: dict[str, list[str]], requests: list[Any], *, max_
             if type(line) is not int or not lines:
                 continue
             start = max(0, min(line, len(lines)) - 1)
-            result[f"{path}:{start + 1}"] = [clean_line(x) for x in lines[start : start + 85]]
+            result[f"{path}:{start + 1}"] = [clean_line(x) for x in lines[start : start + window_lines]]
         elif isinstance(term, str) and 3 <= len(term) <= 100:
             hits: list[Any] = []
             low = term.lower()
@@ -155,6 +162,9 @@ def build_messages(
     focus: str = "",
     ci_report: dict[str, Any] | None = None,
     custom_guide: str = "",
+    lookup_lines: int = 85,
+    max_lookups: int = 8,
+    lookup_max_chars: int = 24_000,
 ) -> list[dict[str, str]]:
     """Construct prompt-injection-resistant system and user messages for one specialist role."""
     scope_desc = custom_guide or DEFAULT_ROLE_GUIDES.get(role, f"Specialist code review for role '{role}'.")
@@ -209,7 +219,7 @@ def build_messages(
         f"Trusted Context:\n{json.dumps(context_obj, ensure_ascii=False)}\n"
         f"Focus: {clean_line(focus)}\n"
         f"Diff:\n{diff_text}\n"
-        f"Relevant Source Excerpts:\n{safe_lookup(source_lines, prefetch)}"
+        f"Relevant Source Excerpts:\n{safe_lookup(source_lines, prefetch, max_queries=max_lookups, window_lines=lookup_lines, max_chars=lookup_max_chars)}"
     )
     return [
         {"role": "system", "content": system_prompt},
