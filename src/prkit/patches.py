@@ -139,6 +139,7 @@ def _run_git(repo_dir: Path, *args: str, data: bytes | None = None, env: dict[st
         capture_output=True,
         env=env,
         timeout=90,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", "replace").strip()

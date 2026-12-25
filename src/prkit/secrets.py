@@ -125,6 +125,7 @@ class SecretStore:
             capture_output=True,
             text=True,
             timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode != 0:
             raise ConfigError("DPAPI encryption failed")
@@ -144,6 +145,7 @@ class SecretStore:
             capture_output=True,
             text=True,
             timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode != 0:
             raise ConfigError("DPAPI decryption failed")

@@ -102,10 +102,16 @@ def run_harness_in_docker(
             timeout=timeout_s,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return {"harness": " ".join(harness_cmd), "exit_code": proc.returncode}
     except subprocess.TimeoutExpired:
-        subprocess.run([docker_bin, "rm", "-f", container_name], capture_output=True, timeout=15)
+        subprocess.run(
+            [docker_bin, "rm", "-f", container_name],
+            capture_output=True,
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         return {"harness": " ".join(harness_cmd), "exit_code": -1, "timeout": True}
 
 

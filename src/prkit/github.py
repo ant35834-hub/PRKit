@@ -136,6 +136,7 @@ def create_app_jwt(app_id: int, pem_private_key: str, *, now: int | None = None)
             input=signing_input,
             capture_output=True,
             timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode != 0:
             raise GitHubError("Failed to sign GitHub App JWT with openssl")

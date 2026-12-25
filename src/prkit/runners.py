@@ -45,6 +45,7 @@ def discover_host() -> dict[str, Any]:
                 ["wsl", "-l", "-q"],
                 capture_output=True,
                 timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if proc.returncode == 0:
                 raw = proc.stdout.decode("utf-16-le", "ignore") or proc.stdout.decode("utf-8", "ignore")

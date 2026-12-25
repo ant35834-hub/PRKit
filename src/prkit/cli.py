@@ -70,6 +70,7 @@ def _detect_git_default_branch(repo_dir: Path) -> str:
             capture_output=True,
             text=True,
             timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode == 0 and "/" in proc.stdout.strip():
             return proc.stdout.strip().split("/", 1)[1]
@@ -82,6 +83,7 @@ def _detect_git_default_branch(repo_dir: Path) -> str:
             capture_output=True,
             text=True,
             timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         branch = proc.stdout.strip()
         if proc.returncode == 0 and branch:
@@ -99,6 +101,7 @@ def _detect_repo_full_name(repo_dir: Path) -> str:
             capture_output=True,
             text=True,
             timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode == 0:
             url = proc.stdout.strip()

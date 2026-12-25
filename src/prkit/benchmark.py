@@ -520,6 +520,7 @@ def _run_oracle(files: dict[str, str], oracle_code: str) -> int:
             cwd=str(root),
             capture_output=True,
             timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return proc.returncode
 

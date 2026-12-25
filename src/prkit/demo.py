@@ -98,6 +98,7 @@ def _git(cwd: Path, *args: str) -> str:
         capture_output=True,
         text=True,
         check=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     return proc.stdout.strip()
 
@@ -299,6 +300,7 @@ def run_demo(*, keep_dir: Path | None = None) -> dict[str, Any]:
             capture_output=True,
             text=True,
             timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
 
         # 4. Run PRKit verification (reports CI unavailable honestly, review verified)
