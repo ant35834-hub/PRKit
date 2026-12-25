@@ -1,0 +1,376 @@
+"""Model-independent provider adapters, routing, cooldowns, and usage accounting.
+
+Supported adapters:
+- openai       : OpenAI Chat Completions API (https://api.openai.com/v1/chat/completions)
+- openrouter   : OpenRouter API with explicit provider allowlist and no hidden fallbacks
+- anthropic    : Anthropic Messages API (https://api.anthropic.com/v1/messages)
+- opencode_go  : OpenCode Go endpoint with thinking/reasoning_effort
+- local        : User-configured local OpenAI-compatible endpoint (e.g. Ollama, vLLM)
+- mock         : Deterministic offline adapter for demos, CI, and contract tests
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from prkit import __version__
+from prkit.config import ProfilesConfig, RouteConfig
+from prkit.errors import (
+    ConfigError,
+    PolicyError,
+    ProviderAuthError,
+    ProviderError,
+    ProviderRateLimitError,
+)
+from prkit.secrets import SecretStore
+from prkit.state import StateStore
+
+DEFAULT_URLS = {
+    "openai": "https://api.openai.com/v1/chat/completions",
+    "openrouter": "https://openrouter.ai/api/v1/chat/completions",
+    "anthropic": "https://api.anthropic.com/v1/messages",
+    "opencode_go": "https://opencode.ai/zen/go/v1/chat/completions",
+    "local": "http://127.0.0.1:11434/v1/chat/completions",
+}
+
+STRICT_PRECISION_QUANTIZATIONS = ["int8", "fp8", "fp16", "bf16", "fp32"]
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects on credentialed API calls."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+@dataclass
+class ProviderResponse:
+    route_label: str
+    adapter: str
+    provider: str
+    model: str
+    parsed: dict[str, Any]
+    generation_id: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cost_usd: float | None = None
+    duration_s: float = 0.0
+    raw_usage: dict[str, Any] = field(default_factory=dict)
+
+
+def _strip_code_fence(text: str) -> str:
+    return re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+
+
+def _estimate_cost(route: RouteConfig, prompt_tokens: int, completion_tokens: int, raw_cost: Any) -> float | None:
+    if isinstance(raw_cost, (int, float)) and raw_cost >= 0:
+        return float(raw_cost)
+    if route.input_cost_per_mtok is not None and route.output_cost_per_mtok is not None:
+        return (
+            (prompt_tokens / 1_000_000.0) * route.input_cost_per_mtok
+            + (completion_tokens / 1_000_000.0) * route.output_cost_per_mtok
+        )
+    return None
+
+
+def _http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: int) -> dict[str, Any]:
+    req = urllib.request.Request(url, json.dumps(payload).encode("utf-8"), headers, method="POST")
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read(4_000_000).decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = b""
+        try:
+            body = exc.read(4096)
+        except OSError:
+            pass
+        if exc.code in (401, 403):
+            raise ProviderAuthError(f"Provider rejected credentials (HTTP {exc.code})") from exc
+        if exc.code == 429 or b"UsageLimitError" in body or b"rate_limit" in body.lower():
+            retry_hdr = exc.headers.get("Retry-After", "") if exc.headers else ""
+            retry_after = float(retry_hdr) if retry_hdr.isdigit() else None
+            raise ProviderRateLimitError(f"Provider rate limited (HTTP {exc.code})", retry_after=retry_after) from exc
+        if exc.code in (400, 422):
+            detail = ""
+            try:
+                err_obj = json.loads(body.decode("utf-8", "ignore"))
+                if isinstance(err_obj, dict):
+                    msg = (err_obj.get("error") or {}).get("message") if isinstance(err_obj.get("error"), dict) else err_obj.get("message")
+                    if isinstance(msg, str) and msg.strip():
+                        detail = f": {msg.strip()[:160]}"
+            except ValueError:
+                pass
+            raise ConfigError(f"Provider rejected request parameters (HTTP {exc.code}){detail}") from exc
+        raise ProviderError(f"Provider HTTP error {exc.code}") from exc
+    except TimeoutError as exc:
+        raise ProviderError("Provider request timed out", code="provider_timeout") from exc
+    except OSError as exc:
+        raise ProviderError(f"Provider network error: {type(exc).__name__}") from exc
+
+
+def build_request(
+    route: RouteConfig,
+    cfg: ProfilesConfig,
+    session_id: str,
+    messages: list[dict[str, str]],
+    api_key: str,
+    *,
+    probe: bool = False,
+) -> tuple[str, dict[str, Any], dict[str, str]]:
+    """Build (url, payload, headers) for the configured adapter, translating high effort."""
+    adapter = route.adapter
+    max_tokens = 2048 if probe else cfg.max_tokens
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "User-Agent": f"PRKit/{__version__}",
+    }
+
+    if adapter == "anthropic":
+        url = route.base_url or DEFAULT_URLS["anthropic"]
+        system_parts = [m["content"] for m in messages if m["role"] == "system"]
+        user_messages = [m for m in messages if m["role"] != "system"]
+        payload: dict[str, Any] = {
+            "model": route.model,
+            "max_tokens": max_tokens,
+            "messages": user_messages,
+        }
+        if system_parts:
+            payload["system"] = "\n\n".join(system_parts)
+        if cfg.effort == "high":
+            budget = min(max(1024, max_tokens // 2), 16384)
+            payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+        headers["x-api-key"] = api_key
+        headers["anthropic-version"] = "2023-06-01"
+        return url, payload, headers
+
+    url = route.base_url or DEFAULT_URLS[adapter]
+    payload = {
+        "model": route.model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+    }
+
+    if adapter == "opencode_go":
+        if cfg.strict_precision:
+            raise PolicyError("strict_precision is enabled; opencode_go precision is undisclosed")
+        headers["x-opencode-session"] = session_id
+        payload["reasoning_effort"] = cfg.effort
+        if route.thinking:
+            payload["thinking"] = {"type": "enabled"}
+        headers["Authorization"] = f"Bearer {api_key}"
+        return url, payload, headers
+
+    if adapter == "openrouter":
+        provider_cfg: dict[str, Any] = {
+            "allow_fallbacks": not bool(route.endpoint),
+            "require_parameters": True,
+        }
+        if route.endpoint:
+            provider_cfg["order"] = [route.endpoint]
+            provider_cfg["only"] = [route.endpoint]
+        if cfg.strict_precision:
+            provider_cfg["quantizations"] = list(STRICT_PRECISION_QUANTIZATIONS)
+        payload["reasoning"] = {"effort": cfg.effort, "exclude": True}
+        payload["provider"] = provider_cfg
+        headers["Authorization"] = f"Bearer {api_key}"
+        return url, payload, headers
+
+    if adapter == "openai":
+        payload.pop("max_tokens", None)
+        payload["max_completion_tokens"] = max_tokens
+        payload["reasoning_effort"] = cfg.effort
+        headers["Authorization"] = f"Bearer {api_key}"
+        return url, payload, headers
+
+    if adapter == "local":
+        if not url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]")):
+            raise PolicyError("local adapter base_url must point to a loopback address")
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        return url, payload, headers
+
+    raise ConfigError(f"Unsupported adapter: {adapter!r}")
+
+
+def parse_provider_payload(
+    route: RouteConfig,
+    result: dict[str, Any],
+    duration_s: float,
+) -> ProviderResponse:
+    """Validate provider response, model/provider identity, and JSON schema."""
+    adapter = route.adapter
+    if adapter == "anthropic":
+        reported_model = str(result.get("model", ""))
+        if reported_model and reported_model != route.model and reported_model not in route.aliases:
+            raise ProviderError(f"Unexpected model returned: {reported_model!r}")
+        stop_reason = result.get("stop_reason")
+        if stop_reason not in ("end_turn", "stop_sequence"):
+            raise ProviderError(f"Incomplete Anthropic response: {stop_reason!r}")
+        text_blocks = [
+            b.get("text", "")
+            for b in result.get("content", [])
+            if isinstance(b, dict) and b.get("type") == "text"
+        ]
+        body = "\n".join(text_blocks).strip()
+        usage = result.get("usage") or {}
+        pt = int(usage.get("input_tokens", 0))
+        ct = int(usage.get("output_tokens", 0))
+        gen_id = str(result.get("id", ""))
+        provider_name = "anthropic"
+        raw_cost = None
+    else:
+        choices = result.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise ProviderError("Provider returned empty choices")
+        answer = choices[0]
+        reported_model = str(result.get("model", ""))
+        if reported_model and reported_model != route.model and reported_model not in route.aliases:
+            raise ProviderError(f"Unexpected model returned: {reported_model!r}")
+        if adapter == "openrouter" and route.reported:
+            actual_provider = str(result.get("provider", "")).lower().replace(" ", "")
+            expected_provider = route.reported.lower().replace(" ", "")
+            if actual_provider != expected_provider:
+                raise ProviderError(f"Unexpected OpenRouter provider: {result.get('provider')!r}")
+        if answer.get("finish_reason") != "stop":
+            raise ProviderError(f"Incomplete response: finish_reason={answer.get('finish_reason')!r}")
+        body = str((answer.get("message") or {}).get("content", "")).strip()
+        usage = result.get("usage") or {}
+        pt = int(usage.get("prompt_tokens", 0))
+        ct = int(usage.get("completion_tokens", 0))
+        gen_id = str(result.get("id", ""))
+        provider_name = str(result.get("provider") or adapter)
+        raw_cost = usage.get("cost")
+
+    try:
+        parsed = json.loads(_strip_code_fence(body))
+    except json.JSONDecodeError as exc:
+        raise ProviderError("Model returned invalid JSON") from exc
+
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("findings", parsed.get("lookups")), list):
+        raise ProviderError("Model JSON missing required 'findings' or 'lookups' list")
+
+    return ProviderResponse(
+        route_label=f"{route.name}/{reported_model or route.model}",
+        adapter=adapter,
+        provider=provider_name,
+        model=reported_model or route.model,
+        parsed=parsed,
+        generation_id=gen_id,
+        prompt_tokens=pt,
+        completion_tokens=ct,
+        cost_usd=_estimate_cost(route, pt, ct, raw_cost),
+        duration_s=duration_s,
+        raw_usage=usage if isinstance(usage, dict) else {},
+    )
+
+
+MockHandler = Callable[[RouteConfig, str, list[dict[str, str]]], dict[str, Any]]
+
+
+class ProviderRouter:
+    """Executes model requests across ordered fallback routes with cooldowns and policy checks."""
+
+    def __init__(
+        self,
+        cfg: ProfilesConfig,
+        *,
+        secrets: SecretStore | None = None,
+        state: StateStore | None = None,
+        http_post: Callable[[str, dict[str, Any], dict[str, str], int], dict[str, Any]] | None = None,
+        mock_handler: MockHandler | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.secrets = secrets or SecretStore()
+        self.state = state
+        self.http_post = http_post or _http_post_json
+        self.mock_handler = mock_handler
+
+    def _is_external(self, route: RouteConfig) -> bool:
+        return route.adapter not in ("mock", "local")
+
+    def invoke(
+        self,
+        role: str,
+        session_id: str,
+        messages: list[dict[str, str]],
+        *,
+        external_approved: bool = False,
+        only_route: str | None = None,
+        probe: bool = False,
+    ) -> ProviderResponse:
+        profile_name = self.cfg.roles.get(role)
+        if not profile_name:
+            raise ConfigError(f"Role {role!r} is not mapped in profiles.toml")
+        routes = self.cfg.profiles.get(profile_name, ())
+        if not routes:
+            raise ConfigError(f"No routes configured for profile {profile_name!r}")
+
+        errors: list[str] = []
+        for route in routes:
+            if only_route and route.name != only_route:
+                continue
+            if self._is_external(route) and not external_approved:
+                raise PolicyError(
+                    f"External model processing via {route.adapter!r} is blocked; "
+                    "approve external_processing_approved in operator registry first"
+                )
+            if not only_route and self.state is not None:
+                until = self.state.get_cooldown(route.name)
+                if until > time.time():
+                    errors.append(f"{route.name}:cooldown")
+                    continue
+
+            start = time.monotonic()
+            try:
+                if route.adapter == "mock":
+                    parsed = self._run_mock(route, role, messages)
+                    return ProviderResponse(
+                        route_label=f"{route.name}/{route.model}",
+                        adapter="mock",
+                        provider="mock",
+                        model=route.model,
+                        parsed=parsed,
+                        generation_id=f"mock-{session_id}",
+                        prompt_tokens=sum(len(m.get("content", "")) // 4 for m in messages),
+                        completion_tokens=len(json.dumps(parsed)) // 4,
+                        cost_usd=0.0,
+                        duration_s=time.monotonic() - start,
+                    )
+
+                api_key = self.secrets.resolve(route.api_key_ref) if route.api_key_ref else ""
+                if route.adapter != "local" and not api_key:
+                    raise ProviderAuthError(f"Missing api_key_ref on route {route.name!r}")
+                url, payload, headers = build_request(
+                    route, self.cfg, session_id, messages, api_key, probe=probe
+                )
+                raw_resp = self.http_post(url, payload, headers, self.cfg.timeout)
+                return parse_provider_payload(route, raw_resp, time.monotonic() - start)
+
+            except ProviderAuthError:
+                raise
+            except ConfigError:
+                raise
+            except PolicyError:
+                raise
+            except ProviderRateLimitError as exc:
+                if self.state is not None:
+                    delay = exc.retry_after if exc.retry_after is not None else float(self.cfg.cooldown)
+                    self.state.set_cooldown(route.name, time.time() + delay)
+                errors.append(f"{route.name}:rate_limit")
+            except ProviderError as exc:
+                errors.append(f"{route.name}:{exc.code}")
+
+        if only_route and not errors:
+            raise ConfigError(f"Route {only_route!r} not found in profile {profile_name!r}")
+        raise ProviderError(f"No eligible reviewer response ({', '.join(errors) or 'no routes'})")
+
+    def _run_mock(self, route: RouteConfig, role: str, messages: list[dict[str, str]]) -> dict[str, Any]:
+        if self.mock_handler is not None:
+            return self.mock_handler(route, role, messages)
+        return {"diagnosis": "", "findings": []}

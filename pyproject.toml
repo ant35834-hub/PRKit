@@ -1,0 +1,42 @@
+[build-system]
+requires = []
+build-backend = "backend"
+backend-path = ["_build"]
+
+[project]
+name = "prkit"
+version = "0.1.0"
+description = "Independent AI peer review for AI-assisted development, with optional sandboxed patch validation and self-hosted runner orchestration."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+authors = [
+    {name = "PRKit Contributors"},
+]
+keywords = ["code-review", "ai", "pull-request", "github", "ci", "peer-review"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = []
+
+[project.optional-dependencies]
+sandbox = []
+runners = []
+all = []
+
+[project.scripts]
+prkit = "prkit.cli:entrypoint"
+
+[project.urls]
+Homepage = "https://github.com/ant35834-hub/PRKit"
+Documentation = "https://github.com/ant35834-hub/PRKit/tree/main/docs"
+Issues = "https://github.com/ant35834-hub/PRKit/issues"

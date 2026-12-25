@@ -1,0 +1,30 @@
+# Contributing to PRKit
+
+Thank you for your interest in contributing to PRKit!
+
+## Principles
+
+- **Zero runtime dependencies in core:** Keep `src/prkit/` pure Python standard library (`>= 3.11`).
+- **Behavioral tests only:** Test real boundaries (SQLite transactions, `git apply`, CLI exit codes, HTTP contract serialization). Avoid source-grepping tests or mocked-out units under test.
+- **Honest verification:** Never fabricate a passing CI check, sandbox run, or live model benchmark.
+- **No private data:** Use synthetic fixtures only. Never commit credentials, tokens, personal paths, or proprietary code.
+
+## Local Development
+
+```bash
+# Run the test suite
+PYTHONPATH=src pytest tests -v
+
+# Run the no-key golden-path demo
+PYTHONPATH=src python -m prkit demo
+
+# Run the offline synthetic benchmark
+PYTHONPATH=src python -m prkit benchmark --mode offline --format markdown
+
+# Build a reproducible wheel with SHA-256 checksum
+python scripts/build_release.py
+```
+
+## License
+
+By submitting a contribution, you agree that your work is licensed under the Apache License, Version 2.0 (see [LICENSE](LICENSE)).

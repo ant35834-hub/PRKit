@@ -1,0 +1,5 @@
+PRKit
+Copyright 2026 PRKit Contributors
+
+This product is an original, clean-room implementation written in Python using
+only the Python standard library for core, sandbox, and runner orchestration.

@@ -1,0 +1,222 @@
+"""Safe patch construction, integrity verification, and isolated git apply."""
+from __future__ import annotations
+
+import difflib
+import hashlib
+import os
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from prkit.errors import PatchError
+from prkit.redact import PEM_MARKER, SENSITIVE_RE, is_private_path
+
+ALLOWED_EXTENSIONS = frozenset({
+    ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+    ".rs", ".go", ".java", ".kt", ".c", ".h", ".cpp", ".hpp",
+    ".css", ".html", ".sql", ".md", ".txt", ".json", ".toml", ".yaml", ".yml",
+})
+
+NEW_TEST_RE = re.compile(
+    r"(^|/)(?:test_[\w-]+\.py|[\w-]+_test\.py|[\w.-]+\.test\.[cm]?[jt]s|[\w.-]+\.spec\.[cm]?[jt]s)$"
+)
+
+SENSITIVE_AUTO_APPLY_RE = re.compile(
+    r"(?i)(?:^|/)(?:\.github/workflows/|\.prkit/|AGENTS\.md$|CLAUDE\.md$|GEMINI\.md$)"
+)
+
+WINDOWS_RESERVED_RE = re.compile(
+    r"(?i)(?:^|/)(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:[./]|$)"
+)
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def is_safe_patch_path(path: str) -> bool:
+    """Validate a relative file path for safe patch generation and automatic application."""
+    if not isinstance(path, str) or not path or len(path) > 260:
+        return False
+    if not re.fullmatch(r"[\w-]+(?:/[\w-]+)*/[\w.-]+|[\w-][\w.-]*", path, re.ASCII):
+        return False
+    if ".." in path.split("/") or path.startswith("/") or "\\" in path:
+        return False
+    if Path(path).name.startswith("."):
+        return False
+    if Path(path).suffix.lower() not in ALLOWED_EXTENSIONS:
+        return False
+    if WINDOWS_RESERVED_RE.search(path):
+        return False
+    if is_private_path(path) or SENSITIVE_AUTO_APPLY_RE.search(path):
+        return False
+    return True
+
+
+def build_patch(
+    source: dict[str, str],
+    edits: list[dict[str, Any]],
+    *,
+    max_edits: int = 12,
+    max_patch_bytes: int = 120_000,
+) -> tuple[bytes, dict[str, str], str]:
+    """Construct a unified diff from unique literal edits.
+
+    Returns (diff_bytes, changed_files_map, test_id).
+    Rejects path traversal, sensitive/workflow paths, secrets, ambiguous matches,
+    and binary or oversized diffs.
+    """
+    if not isinstance(edits, list) or not (1 <= len(edits) <= max_edits):
+        raise PatchError(f"Expected 1-{max_edits} edits")
+
+    changed: dict[str, str] = {}
+    test_id = ""
+
+    for edit in edits:
+        if not isinstance(edit, dict):
+            raise PatchError("Each edit must be a JSON object")
+        path = edit.get("path")
+        old = edit.get("old")
+        new = edit.get("new")
+        if not isinstance(path, str) or not is_safe_patch_path(path):
+            raise PatchError(f"Disallowed or unsafe patch path: {path!r}")
+        if not isinstance(old, str) or not isinstance(new, str):
+            raise PatchError("Edit 'old' and 'new' must be strings")
+        if "\0" in old or "\0" in new or "\r" in old or "\r" in new:
+            raise PatchError("Binary or CR characters are not allowed in edits")
+
+        before = changed.get(path, source.get(path, ""))
+        if not old:
+            if path in source or path in changed or not NEW_TEST_RE.search(path):
+                raise PatchError(f"Empty 'old' is only permitted when creating a new test file: {path!r}")
+            after = new
+            if not test_id:
+                test_id = Path(path).stem
+        else:
+            if before.count(old) != 1:
+                raise PatchError(f"Literal 'old' snippet must match exactly once in {path!r}")
+            after = before.replace(old, new, 1)
+
+        if any(PEM_MARKER in v or SENSITIVE_RE.search(v) for v in (path, old, new)):
+            raise PatchError("Edit contains secret-like material")
+        if before == after:
+            raise PatchError(f"Edit produced no change in {path!r}")
+        changed[path] = after
+        if not test_id and NEW_TEST_RE.search(path):
+            test_id = Path(path).stem
+
+    diff_parts: list[str] = []
+    for path, after in sorted(changed.items()):
+        before = source.get(path, "")
+        diff_parts.append(f"diff --git a/{path} b/{path}\n")
+        if path not in source:
+            diff_parts.append("new file mode 100644\n")
+        udiff = difflib.unified_diff(
+            before.splitlines(True),
+            after.splitlines(True),
+            f"a/{path}" if path in source else "/dev/null",
+            f"b/{path}",
+            lineterm="\n",
+        )
+        for line in udiff:
+            if PEM_MARKER in line or SENSITIVE_RE.search(line):
+                raise PatchError("Generated diff context contains sensitive material")
+            diff_parts.append(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n")
+
+    diff_bytes = "".join(diff_parts).encode("utf-8")
+    if len(diff_bytes) > max_patch_bytes:
+        raise PatchError("Generated patch exceeds maximum size limit")
+    return diff_bytes, changed, test_id
+
+
+def _run_git(repo_dir: Path, *args: str, data: bytes | None = None, env: dict[str, str] | None = None) -> bytes:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(repo_dir),
+        input=data,
+        capture_output=True,
+        env=env,
+        timeout=90,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", "replace").strip()
+        raise PatchError(f"git {' '.join(args[:2])} failed: {err[:160]}")
+    return proc.stdout
+
+
+def apply_verified_patches(
+    repo_dir: Path,
+    patches_batch: list[tuple[bytes, dict[str, Any]]],
+    *,
+    expected_branch_not: tuple[str, ...] = ("", "main", "master"),
+    allow_base_branch: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Verify repo state, HEAD SHA, digests, and outputs in an isolated git index before applying.
+
+    Never auto-commits, pushes, or overwrites dirty user edits.
+    """
+    branch = _run_git(repo_dir, "branch", "--show-current").decode("utf-8").strip()
+    if not allow_base_branch and branch in expected_branch_not:
+        raise PatchError(f"Refusing to apply patch on branch {branch!r}; check out the PR branch first")
+
+    head_sha = _run_git(repo_dir, "rev-parse", "HEAD").decode("utf-8").strip()
+    touched_paths: set[str] = set()
+    combined_diff = b""
+
+    for diff_bytes, finding in patches_batch:
+        reviewed_sha = finding.get("reviewed_sha", "")
+        if reviewed_sha and reviewed_sha != head_sha:
+            raise PatchError(
+                f"Stale patch for {finding['id']}: reviewed SHA {reviewed_sha[:12]} != current HEAD {head_sha[:12]}"
+            )
+        expected_digest = finding.get("patch_sha256", "")
+        if not expected_digest or sha256_bytes(diff_bytes) != expected_digest:
+            raise PatchError(f"Patch digest mismatch for {finding['id']}")
+        files = finding.get("patch_files", [])
+        if not files:
+            raise PatchError(f"Finding {finding['id']} has no patch files")
+        if any(not is_safe_patch_path(p) for p in files):
+            raise PatchError(f"Finding {finding['id']} touches a disallowed path")
+        if touched_paths.intersection(files):
+            raise PatchError(f"Overlapping patch files detected across batch for {finding['id']}")
+        for rel in files:
+            full = repo_dir / rel
+            if full.is_symlink():
+                raise PatchError(f"Refusing to patch symlink: {rel}")
+        touched_paths.update(files)
+        combined_diff += diff_bytes
+
+    dirty = _run_git(repo_dir, "status", "--porcelain", "--", *sorted(touched_paths)).strip()
+    if dirty:
+        raise PatchError("Target files have uncommitted local changes; commit or stash before --apply")
+
+    # Isolated index dry-run validation before touching the user's working tree.
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "prkit-check.index"))
+        _run_git(repo_dir, "read-tree", head_sha, env=env)
+        _run_git(repo_dir, "apply", "--cached", "--whitespace=nowarn", "-", data=combined_diff, env=env)
+        raw_names = _run_git(repo_dir, "diff", "--cached", "--name-only", "-z", head_sha, env=env).decode("utf-8")
+        actual_paths = {p for p in raw_names.split("\0") if p}
+        if actual_paths != touched_paths:
+            raise PatchError("Applied file set does not match finding manifest")
+        for _, finding in patches_batch:
+            for path, expected_hash in (finding.get("patch_outputs") or {}).items():
+                actual_blob = _run_git(repo_dir, "show", f":{path}", env=env)
+                if sha256_bytes(actual_blob) != expected_hash:
+                    raise PatchError(f"Verified output hash mismatch for {path}")
+
+    if _run_git(repo_dir, "rev-parse", "HEAD").decode("utf-8").strip() != head_sha:
+        raise PatchError("Repository HEAD changed during patch verification")
+
+    if not dry_run:
+        _run_git(repo_dir, "apply", "--index", "--whitespace=nowarn", "-", data=combined_diff)
+
+    return {
+        "applied": not dry_run,
+        "head_sha": head_sha,
+        "branch": branch,
+        "files": sorted(touched_paths),
+    }
