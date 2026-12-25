@@ -163,6 +163,9 @@ def build_request(
         payload["reasoning_effort"] = cfg.effort
         if route.thinking:
             payload["thinking"] = {"type": "enabled"}
+        tier = route.service_tier or ("fast" if "deepseek" in route.model.lower() else "")
+        if tier:
+            payload["service_tier"] = tier
         headers["Authorization"] = f"Bearer {api_key}"
         return url, payload, headers
 

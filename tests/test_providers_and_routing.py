@@ -57,6 +57,26 @@ def test_high_effort_translation_and_local_loopback_enforcement():
     assert payload["thinking"]["type"] == "enabled"
     assert headers["x-api-key"] == "k3"
 
+    # OpenCode Go defaults service_tier="fast" for deepseek models
+    go_cfg = parse_profiles(tomllib.loads("""
+        effort = "high"
+        workers = 1
+        timeout = 30
+        cooldown = 10
+        max_tokens = 2048
+        strict_precision = false
+        [roles]
+        security = "go_prof"
+        [[go_prof]]
+        name = "go"
+        adapter = "opencode_go"
+        model = "deepseek-v4.1-flash"
+        thinking = true
+    """))
+    _, go_payload, _ = build_request(go_cfg.profiles["go_prof"][0], go_cfg, "s1", msgs, "k4")
+    assert go_payload["service_tier"] == "fast"
+    assert go_payload["thinking"] == {"type": "enabled"}
+
     # Local adapter rejects non-loopback endpoints
     local_cfg = parse_profiles(tomllib.loads("""
         effort = "high"

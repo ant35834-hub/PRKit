@@ -46,6 +46,7 @@ class RouteConfig:
     endpoint: str = ""
     reported: str = ""
     thinking: bool = False
+    service_tier: str = ""
     aliases: tuple[str, ...] = ()
     input_cost_per_mtok: float | None = None
     output_cost_per_mtok: float | None = None
@@ -204,6 +205,7 @@ def parse_profiles(data: dict[str, Any]) -> ProfilesConfig:
                 endpoint=endpoint,
                 reported=reported,
                 thinking=bool(item.get("thinking", False)),
+                service_tier=str(item.get("service_tier", "")),
                 aliases=tuple(str(a) for a in item.get("aliases", [])),
                 input_cost_per_mtok=item.get("input_cost_per_mtok"),
                 output_cost_per_mtok=item.get("output_cost_per_mtok"),
