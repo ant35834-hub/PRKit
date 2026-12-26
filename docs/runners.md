@@ -42,7 +42,7 @@ requires = ["docker"]
 timeout_minutes = 25
 ```
 
-Validation enforces unique IDs, safe relative paths, allowed script interpreters (`.sh`, `.ps1`, `.py`), bounded timeouts (`1..120` min), existing script files, and at least one genuine `kind = "e2e"` suite.
+Validation enforces unique IDs, safe relative paths, allowed script interpreters (`.sh`, `.ps1`, `.py`), positive integer timeouts (`>= 1` min), existing script files, and at least one genuine `kind = "e2e"` suite.
 
 Generate a hardened parallel GitHub Actions workflow preview:
 

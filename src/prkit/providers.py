@@ -124,6 +124,31 @@ class ProviderResponseFormatError(ProviderError):
     code = "invalid_json"
     no_cooldown = True
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        cached_prompt_tokens: int = 0,
+        cache_creation_input_tokens: int = 0,
+        cost_usd: float | None = None,
+    ) -> None:
+        super().__init__(message, code=code)
+        self.prompt_tokens = prompt_tokens
+        self.completion_tokens = completion_tokens
+        self.cached_prompt_tokens = cached_prompt_tokens
+        self.cache_creation_input_tokens = cache_creation_input_tokens
+        self.cost_usd = cost_usd
+
+
+class ProviderTruncationError(ProviderError):
+    """Response stopped due to output token cap (must not cool down healthy route)."""
+
+    code = "response_truncated"
+    no_cooldown = True
+
 
 def _extract_json_object(text: str) -> dict[str, Any]:
     """Parse a JSON object from model output, tolerating prose around fenced JSON or raw objects."""
@@ -306,7 +331,7 @@ def build_request(
             "responseMimeType": "application/json",
         }
         budget_map = {"low": 1024, "medium": 4096, "high": 12288, "max": 24576}
-        if route.thinking or effective_effort in budget_map:
+        if not probe and (route.thinking or effective_effort in budget_map):
             gen_cfg["thinkingConfig"] = {"thinkingBudget": budget_map.get(effective_effort, 12288)}
         payload = {"contents": contents, "generationConfig": gen_cfg}
         if system_parts:
@@ -344,7 +369,7 @@ def build_request(
             provider_cfg["only"] = [route.endpoint]
         if cfg.strict_precision:
             provider_cfg["quantizations"] = list(STRICT_PRECISION_QUANTIZATIONS)
-        or_effort = "high" if effective_effort == "max" and not route.effort else effective_effort
+        or_effort = "high" if effective_effort == "max" else effective_effort
         payload["reasoning"] = {"effort": or_effort, "exclude": True}
         payload["response_format"] = {"type": "json_object"}
         payload["provider"] = provider_cfg
@@ -355,7 +380,7 @@ def build_request(
         payload["prompt_cache_key"] = hashlib.sha256(session_id.encode()).hexdigest()
         payload.pop("max_tokens", None)
         payload["max_completion_tokens"] = max_tokens
-        oa_effort = "high" if effective_effort == "max" and not route.effort else effective_effort
+        oa_effort = "high" if effective_effort == "max" else effective_effort
         payload["reasoning_effort"] = oa_effort
         headers["Authorization"] = f"Bearer {api_key}"
         return url, payload, headers
@@ -392,6 +417,8 @@ def parse_provider_payload(
         if reported_model and reported_model != route.model and reported_model not in route.aliases:
             raise ProviderError(f"Unexpected model returned: {reported_model!r}")
         stop_reason = result.get("stop_reason")
+        if stop_reason == "max_tokens":
+            raise ProviderTruncationError("Incomplete Anthropic response: 'max_tokens'")
         if stop_reason not in ("end_turn", "stop_sequence"):
             raise ProviderError(f"Incomplete Anthropic response: {stop_reason!r}")
         text_blocks = [
@@ -412,6 +439,8 @@ def parse_provider_payload(
             raise ProviderError("Gemini returned empty candidates")
         cand = candidates[0]
         finish = cand.get("finishReason", "")
+        if finish == "MAX_TOKENS":
+            raise ProviderTruncationError("Incomplete Gemini response: finishReason='MAX_TOKENS'")
         if finish not in ("STOP", ""):
             raise ProviderError(f"Incomplete Gemini response: finishReason={finish!r}")
         parts = (cand.get("content") or {}).get("parts", [])
@@ -441,32 +470,61 @@ def parse_provider_payload(
             expected_provider = route.reported.lower().replace(" ", "")
             if actual_provider != expected_provider:
                 raise ProviderError(f"Unexpected OpenRouter provider: {result.get('provider')!r}")
+        if answer.get("finish_reason") == "length":
+            raise ProviderTruncationError("Incomplete response: finish_reason='length'")
         if answer.get("finish_reason") != "stop":
             raise ProviderError(f"Incomplete response: finish_reason={answer.get('finish_reason')!r}")
         raw_content = (answer.get("message") or {}).get("content")
         body = raw_content.strip() if isinstance(raw_content, str) else ""
-        if not body:
-            raise ProviderResponseFormatError("Model returned empty content", code="empty_response")
         usage = result.get("usage") or {}
         pt = int(usage.get("prompt_tokens", 0))
         ct = int(usage.get("completion_tokens", 0))
         gen_id = str(result.get("id", ""))
         provider_name = str(result.get("provider") or adapter)
         raw_cost = usage.get("cost")
+        if not body:
+            cached_empty = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or usage.get("cached_tokens") or 0)
+            raise ProviderResponseFormatError(
+                "Model returned empty content",
+                code="empty_response",
+                prompt_tokens=pt,
+                completion_tokens=ct,
+                cached_prompt_tokens=cached_empty,
+                cost_usd=_estimate_cost(route, pt, ct, raw_cost),
+            )
 
     cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens")
                  or usage.get("cached_tokens") or usage.get("cache_read_input_tokens")
                  or usage.get("cachedContentTokenCount") or 0)
     created = int(usage.get("cache_creation_input_tokens") or 0)
     if adapter == "anthropic":
+        base_pt = pt
         pt += cached + created
-    parsed = _extract_json_object(body)
-
-    has_valid_action = any(
-        isinstance(parsed.get(k), list) for k in _ACTION_KEYS
-    )
-    if not isinstance(parsed, dict) or not has_valid_action:
-        raise ProviderResponseFormatError("Model JSON missing required 'findings', 'lookups', or 'tool_calls' list")
+        est_cost = None
+        if route.input_cost_per_mtok is not None and route.output_cost_per_mtok is not None:
+            est_cost = (
+                (base_pt / 1_000_000.0) * route.input_cost_per_mtok
+                + (cached / 1_000_000.0) * route.input_cost_per_mtok * 0.1
+                + (created / 1_000_000.0) * route.input_cost_per_mtok * 1.25
+                + (ct / 1_000_000.0) * route.output_cost_per_mtok
+            )
+    else:
+        est_cost = _estimate_cost(route, pt, ct, raw_cost)
+    try:
+        parsed = _extract_json_object(body)
+        has_valid_action = any(isinstance(parsed.get(k), list) for k in _ACTION_KEYS)
+        if not isinstance(parsed, dict) or not has_valid_action:
+            raise ProviderResponseFormatError("Model JSON missing required 'findings', 'lookups', or 'tool_calls' list")
+    except ProviderResponseFormatError as exc:
+        raise ProviderResponseFormatError(
+            str(exc),
+            code=exc.code,
+            prompt_tokens=pt,
+            completion_tokens=ct,
+            cached_prompt_tokens=cached,
+            cache_creation_input_tokens=created,
+            cost_usd=est_cost,
+        ) from exc
 
     window = route.context_window or reported_window(result) or FALLBACK_WINDOW
     return ProviderResponse(
@@ -478,7 +536,7 @@ def parse_provider_payload(
         generation_id=gen_id,
         prompt_tokens=pt,
         completion_tokens=ct,
-        cost_usd=_estimate_cost(route, pt, ct, raw_cost),
+        cost_usd=est_cost,
         duration_s=duration_s,
         cached_prompt_tokens=cached,
         cache_creation_input_tokens=created,
@@ -540,14 +598,18 @@ class ProviderRouter:
         failure_codes: set[str] = set()
         if session and session.route:
             routes = sorted(routes, key=lambda r: r.name != session.route)
+        blocked_external = False
         for route in routes:
             if only_route and route.name != only_route:
                 continue
             if self._is_external(route) and not external_approved:
-                raise PolicyError(
-                    f"External model processing via {route.adapter!r} is blocked; "
-                    "approve external_processing_approved in operator registry first"
-                )
+                if only_route:
+                    raise PolicyError(
+                        f"External model processing via {route.adapter!r} is blocked; "
+                        "approve external_processing_approved in operator registry first"
+                    )
+                blocked_external = True
+                continue
             if not only_route and self.state is not None:
                 until = self.state.get_cooldown(route.name)
                 if until > time.time():
@@ -604,6 +666,15 @@ class ProviderRouter:
                             self.state.set_cooldown(route.name, 0)
                         return response
                     except ProviderResponseFormatError as exc:
+                        if session:
+                            session.prompt += exc.prompt_tokens
+                            session.completion += exc.completion_tokens
+                            session.cached += exc.cached_prompt_tokens
+                            session.created += exc.cache_creation_input_tokens
+                            if exc.cost_usd is not None:
+                                session.cost = (session.cost or 0.0) + exc.cost_usd
+                            if attempt == 0:
+                                session.attempts += 1
                         if attempt == 0:
                             continue
                         raise exc
@@ -622,12 +693,17 @@ class ProviderRouter:
                 errors.append(f"{route.name}:rate_limit ({error_detail(exc)})")
             except ProviderError as exc:
                 failure_codes.add(exc.code)
-                if route.adapter == "openrouter" and route.endpoint and (
+                if (route.adapter == "openrouter" and route.endpoint) and (
                     exc.code == "http_404" or re.search(r"HTTP(?: error)? 404\b", str(exc))
                 ):
                     if self.state:
                         self.state.set_cooldown(route.name, time.time() + 1800, "endpoint_not_found")
                     errors.append(f"{route.name}:endpoint_not_found (HTTP 404 endpoint missing)")
+                    continue
+                if exc.code == "http_404" or re.search(r"HTTP(?: error)? 404\b", str(exc)):
+                    if self.state:
+                        self.state.set_cooldown(route.name, time.time() + 1800, "endpoint_not_found")
+                    errors.append(f"{route.name}:endpoint_not_found (HTTP 404 model or endpoint missing)")
                     continue
                 if (
                     self.state is not None
@@ -642,6 +718,11 @@ class ProviderRouter:
 
         if only_route and not errors:
             raise ConfigError(f"Route {only_route!r} not found in profile {profile_name!r}")
+        if blocked_external and not errors:
+            raise PolicyError(
+                "External model processing is blocked; "
+                "approve external_processing_approved in operator registry first"
+            )
         if errors and all("endpoint_not_found" in e for e in errors):
             raise ProviderError(", ".join(errors), code="endpoint_not_found")
         code = "provider_timeout" if "provider_timeout" in failure_codes else None

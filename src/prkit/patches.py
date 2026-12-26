@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from prkit.errors import PatchError
-from prkit.redact import SENSITIVE_RE, contains_pem_private_key, is_private_path
+from prkit.redact import contains_pem_private_key, contains_secret, is_private_path
 
 ALLOWED_EXTENSIONS = frozenset({
     ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
@@ -136,7 +136,7 @@ def build_patch(
                 raise PatchError(f"Literal 'old' snippet must match exactly once in {path!r}")
             after = before.replace(old_norm, new_norm, 1)
 
-        if any(contains_pem_private_key(v) or SENSITIVE_RE.search(v) for v in (path, old_norm, new_norm)):
+        if any(contains_secret(v) for v in (path, old_norm, new_norm)):
             raise PatchError("Edit contains secret-like material")
         if before == after:
             raise PatchError(f"Edit produced no change in {path!r}")
@@ -165,7 +165,7 @@ def _render_diff(source: dict[str, str], changed: dict[str, str]) -> bytes:
             lineterm="\n",
         )
         for line in udiff:
-            if contains_pem_private_key(line) or SENSITIVE_RE.search(line):
+            if contains_secret(line):
                 raise PatchError("Generated diff context contains sensitive material")
             diff_parts.append(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n")
 
@@ -208,12 +208,21 @@ def _combine_batch(repo: Path, head: str, batch: list[tuple[bytes, dict[str, Any
             if not _run_git(repo, "ls-tree", head, "--", path, env=env):
                 if path in changed:
                     raise PatchError(f"Conflicting file creation: {path}")
-                changed[path] = blob.decode()
+                try:
+                    changed[path] = blob.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise PatchError(f"Non-UTF-8 file cannot be batch-merged: {path}") from exc
                 continue
             if path not in source:
-                source[path] = _run_git(repo, "show", f"{head}:{path}", env=env).decode()
+                try:
+                    source[path] = _run_git(repo, "show", f"{head}:{path}", env=env).decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise PatchError(f"Non-UTF-8 file cannot be batch-merged: {path}") from exc
             before = source[path].splitlines(True)
-            after = blob.decode().splitlines(True)
+            try:
+                after = blob.decode("utf-8").splitlines(True)
+            except UnicodeDecodeError as exc:
+                raise PatchError(f"Non-UTF-8 file cannot be batch-merged: {path}") from exc
             edits = changes.setdefault(path, [])
             for tag, start, stop, left, right in difflib.SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
                 if tag == "equal":
@@ -271,6 +280,16 @@ def apply_verified_patches(
             full = repo_dir / rel
             if full.is_symlink():
                 raise PatchError(f"Refusing to patch symlink: {rel}")
+            root_resolved = repo_dir.resolve()
+            parent = full.parent
+            while parent != repo_dir and parent != parent.parent:
+                if parent.is_symlink():
+                    raise PatchError(f"Refusing to patch through symlinked directory: {rel}")
+                parent = parent.parent
+            try:
+                full.resolve(strict=False).relative_to(root_resolved)
+            except ValueError as exc:
+                raise PatchError(f"Patch target escapes repository root: {rel}") from exc
         touched_paths.update(files)
         combined_diff += diff_bytes
 

@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import sqlite3
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -250,22 +252,37 @@ class StateStore:
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
             conn.execute("BEGIN IMMEDIATE")
-            ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
-            if ver < 2:
-                # Migration v1 -> v2: add actor_type tracking to findings & audit_findings
-                for tbl in ("findings", "audit_findings"):
-                    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
-                    if "actor_type" not in cols:
-                        conn.execute(f"ALTER TABLE {tbl} ADD COLUMN actor_type TEXT NOT NULL DEFAULT ''")
-            if ver < 3:
-                for tbl in ("role_runs", "audit_agent_runs"):
-                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN error_detail TEXT NOT NULL DEFAULT ''")
-                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN cached_prompt_tokens INTEGER NOT NULL DEFAULT 0")
-                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0")
-                conn.execute("ALTER TABLE provider_cooldowns ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
-                conn.execute(f"PRAGMA user_version = {DB_SCHEMA_VERSION}")
-
-            conn.commit()
+            try:
+                ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                if ver < 2:
+                    # Migration v1 -> v2: add actor_type tracking to findings & audit_findings
+                    for tbl in ("findings", "audit_findings"):
+                        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                        if "actor_type" not in cols:
+                            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN actor_type TEXT NOT NULL DEFAULT ''")
+                if ver < 3:
+                    for tbl in ("role_runs", "audit_agent_runs"):
+                        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                        if "error_detail" not in cols:
+                            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN error_detail TEXT NOT NULL DEFAULT ''")
+                        if "cached_prompt_tokens" not in cols:
+                            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN cached_prompt_tokens INTEGER NOT NULL DEFAULT 0")
+                        if "cache_creation_input_tokens" not in cols:
+                            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0")
+                    cd_cols = {r[1] for r in conn.execute("PRAGMA table_info(provider_cooldowns)").fetchall()}
+                    if "reason" not in cd_cols:
+                        conn.execute("ALTER TABLE provider_cooldowns ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
+                    conn.execute(f"PRAGMA user_version = {DB_SCHEMA_VERSION}")
+                conn.commit()
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        if sys.platform != "win32" and self.db_path.exists():
+            try:
+                os.chmod(self.db_path, 0o600)
+            except OSError:
+                pass
 
     def claim_round(
         self,
@@ -566,7 +583,9 @@ class StateStore:
             raise BudgetExceededError(
                 f"PR #{pr_number} has {usage['uncertain_count']} role run(s) with uncertain timeout billing; reconcile before retrying"
             )
-        if max_usd >= 0 and usage["cost_usd"] >= max_usd and usage["cost_usd"] > 0:
+        if max_usd == 0.0:
+            raise BudgetExceededError(f"PR #{pr_number} spend budget is $0.00; refusing paid review")
+        if max_usd > 0 and usage["cost_usd"] >= max_usd:
             raise BudgetExceededError(
                 f"PR #{pr_number} spend (${usage['cost_usd']:.4f}) reached budget limit (${max_usd:.2f})"
             )
@@ -873,12 +892,28 @@ class StateStore:
             row = conn.execute("SELECT * FROM audit_runs WHERE audit_id=?", (audit_id,)).fetchone()
             return dict(row) if row else None
 
-    def list_audit_runs(self, *, repo_key: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+    def list_audit_runs(
+        self,
+        *,
+        repo_key: str | None = None,
+        repo_path: str | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
         with self._connect() as conn:
-            if repo_key:
+            if repo_key and repo_path:
+                rows = conn.execute(
+                    "SELECT * FROM audit_runs WHERE repo_key=? OR repo_path=? ORDER BY started_at DESC LIMIT ?",
+                    (repo_key, repo_path, limit),
+                ).fetchall()
+            elif repo_key:
                 rows = conn.execute(
                     "SELECT * FROM audit_runs WHERE repo_key=? ORDER BY started_at DESC LIMIT ?",
                     (repo_key, limit),
+                ).fetchall()
+            elif repo_path:
+                rows = conn.execute(
+                    "SELECT * FROM audit_runs WHERE repo_path=? ORDER BY started_at DESC LIMIT ?",
+                    (repo_path, limit),
                 ).fetchall()
             else:
                 rows = conn.execute(
@@ -887,9 +922,25 @@ class StateStore:
                 ).fetchall()
             return [dict(r) for r in rows]
 
-    def latest_audit_run(self, *, repo_key: str | None = None) -> dict[str, Any] | None:
-        runs = self.list_audit_runs(repo_key=repo_key, limit=1)
+    def latest_audit_run(
+        self,
+        *,
+        repo_key: str | None = None,
+        repo_path: str | None = None,
+    ) -> dict[str, Any] | None:
+        runs = self.list_audit_runs(repo_key=repo_key, repo_path=repo_path, limit=1)
         return runs[0] if runs else None
+
+    def delete_round_records(self, scope: RepoScope, pr_number: int, request_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM rounds WHERE host=? AND installation_id=? AND repo_id=? AND pr_number=? AND request_id=?",
+                (scope.host, scope.installation_id, scope.repo_id, pr_number, request_id),
+            )
+
+    def delete_audit_run(self, audit_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM audit_runs WHERE audit_id=?", (audit_id,))
 
     def upsert_audit_agent_run(
         self,

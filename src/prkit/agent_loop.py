@@ -17,10 +17,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from prkit.config import TestProfileConfig
-from prkit.patches import is_safe_finding_path
+from prkit.patches import NEW_TEST_RE, is_safe_finding_path
 from prkit.providers import ProviderResponse, ProviderRouter, ReviewSession
 from prkit.redact import clean_line, is_private_path, redact_text
-from prkit.roles import _match_glob
+from prkit.roles import _match_glob, is_denied_path, matches_path_scope
 from prkit.sandbox import (
     find_docker_binary,
     run_command_in_container,
@@ -31,10 +31,11 @@ AGENTIC_TOOL_CONTRACT = (
     "You have an isolated coding & testing sandbox (the real repository is read-only). "
     "On any turn, you may call one or more tools by returning strict JSON:\n"
     '{"tool_calls": [\n'
-    '  {"tool": "read_file", "path": "relative/path.py", "start_line": 1, "end_line": 200},\n'
+    '  {"tool": "read_file", "path": "relative/path.py", "start_line": 1, "end_line": 200, "column": 0},\n'
     '  {"tool": "list_dir", "path": "src"},\n'
     '  {"tool": "glob", "pattern": "**/*.py"},\n'
-    '  {"tool": "search", "query": "symbol_or_text"},\n'
+    '  {"tool": "search", "query": "symbol_or_text", "offset": 0},\n'
+    '  {"tool": "recall", "turn": 1, "offset": 0},\n'
     '  {"tool": "write_file", "path": "tests/test_new.py", "content": "..."},\n'
     '  {"tool": "apply_edit", "path": "src/app.py", "old": "exact", "new": "replacement"},\n'
     '  {"tool": "run_test", "test_path": "tests/test_new.py"},\n'
@@ -45,6 +46,7 @@ AGENTIC_TOOL_CONTRACT = (
     "Follow next_start_line with start_line, next_offset with offset, and next_column with column. "
     "Use recall with turn and optional offset for archived evidence. Include candidate_findings "
     "with supporting evidence on intermediate turns. "
+    "Files outside your assigned paths scope are read-only (new test files are allowed unless denied). "
     "If container execution is unavailable, continue static review and mark tests unverified. "
     "Use write_file/apply_edit/run_test to write regression tests, verify fixes fail before and pass after, "
     "and inspect real test output before submitting. "
@@ -63,9 +65,16 @@ class AgenticSandboxSession:
         test_profiles: dict[str, TestProfileConfig] | None = None,
         sandbox_enabled: bool = True,
         docker_bin: str | None = None,
+        write_paths: tuple[str, ...] = (),
+        exclude_paths: tuple[str, ...] = (),
+        denied_paths: tuple[str, ...] = (),
     ) -> None:
-        self.base_snapshot = dict(snapshot)
-        self.workspace: dict[str, str] = dict(snapshot)
+        self.denied_paths = denied_paths
+        self.write_paths = write_paths
+        self.exclude_paths = exclude_paths
+        filtered = {p: v for p, v in snapshot.items() if not is_denied_path(p, denied_paths)}
+        self.base_snapshot = dict(filtered)
+        self.workspace: dict[str, str] = dict(filtered)
         self.images = images
         self.test_profiles = test_profiles or {}
         self.sandbox_enabled = sandbox_enabled
@@ -74,6 +83,17 @@ class AgenticSandboxSession:
         self.reads: dict[tuple[str, int, int, int], int] = {}
         self.archive: dict[int, str] = {}
         self.test_history: list[dict[str, Any]] = []
+
+    def _can_write(self, path: str, *, creating_new: bool = False) -> tuple[bool, str]:
+        if not is_safe_finding_path(path) or is_private_path(path) or is_denied_path(path, self.denied_paths):
+            return False, "Disallowed path"
+        if self.write_paths or self.exclude_paths:
+            in_scope = matches_path_scope(path, self.write_paths, self.exclude_paths, self.denied_paths)
+            if not in_scope:
+                if creating_new and NEW_TEST_RE.search(path) and not is_denied_path(path, self.denied_paths):
+                    return True, ""
+                return False, "Read-only outside agent paths scope"
+        return True, ""
 
     def execute_tool_call(self, call: dict[str, Any]) -> dict[str, Any]:
         tool = str(call.get("tool", "")).strip()
@@ -116,7 +136,7 @@ class AgenticSandboxSession:
 
     def _tool_read_file(self, call: dict[str, Any]) -> dict[str, Any]:
         path = str(call.get("path", "")).replace("\\", "/")
-        if path not in self.workspace:
+        if is_denied_path(path, self.denied_paths) or path not in self.workspace:
             return {"ok": False, "tool": "read_file", "path": path, "error": "File not found"}
         lines = self.workspace[path].splitlines()
         start = max(1, int(call.get("start_line", 1) or 1))
@@ -150,6 +170,8 @@ class AgenticSandboxSession:
         prefix = str(call.get("path", "")).replace("\\", "/").strip("/")
         entries: set[str] = set()
         for p in self.workspace:
+            if is_denied_path(p, self.denied_paths):
+                continue
             if not prefix:
                 entries.add(p.split("/", 1)[0])
             elif p.startswith(prefix + "/"):
@@ -160,7 +182,7 @@ class AgenticSandboxSession:
         pattern = str(call.get("pattern", "")).strip()
         if not pattern:
             return {"ok": False, "tool": "glob", "error": "Missing pattern"}
-        matched = [p for p in sorted(self.workspace) if _match_glob(p, pattern)]
+        matched = [p for p in sorted(self.workspace) if not is_denied_path(p, self.denied_paths) and _match_glob(p, pattern)]
         return {"ok": True, "tool": "glob", "pattern": pattern, "matches": matched}
 
     def _tool_search(self, call: dict[str, Any]) -> dict[str, Any]:
@@ -173,6 +195,8 @@ class AgenticSandboxSession:
         seen = 0
         size = 0
         for fname in sorted(self.workspace):
+            if is_denied_path(fname, self.denied_paths):
+                continue
             for idx, line in enumerate(self.workspace[fname].splitlines(), 1):
                 if low in line.lower():
                     if seen < offset:
@@ -192,8 +216,9 @@ class AgenticSandboxSession:
     def _tool_write_file(self, call: dict[str, Any]) -> dict[str, Any]:
         path = str(call.get("path", "")).replace("\\", "/")
         content = call.get("content")
-        if not is_safe_finding_path(path) or is_private_path(path):
-            return {"ok": False, "tool": "write_file", "path": path, "error": "Disallowed path"}
+        allowed, reason = self._can_write(path, creating_new=(path not in self.workspace))
+        if not allowed:
+            return {"ok": False, "tool": "write_file", "path": path, "error": reason}
         if not isinstance(content, str) or "\0" in content:
             return {"ok": False, "tool": "write_file", "path": path, "error": "Invalid content"}
         self.reads.clear()
@@ -204,13 +229,14 @@ class AgenticSandboxSession:
         path = str(call.get("path", "")).replace("\\", "/")
         old = call.get("old")
         new = call.get("new")
-        if not is_safe_finding_path(path) or is_private_path(path):
-            return {"ok": False, "tool": "apply_edit", "path": path, "error": "Disallowed path"}
         if not isinstance(old, str) or not isinstance(new, str):
             return {"ok": False, "tool": "apply_edit", "path": path, "error": "'old' and 'new' must be strings"}
-        current = self.workspace.get(path, "").replace("\r\n", "\n")
         old_n = old.replace("\r\n", "\n")
         new_n = new.replace("\r\n", "\n")
+        allowed, reason = self._can_write(path, creating_new=(not old_n and path not in self.workspace))
+        if not allowed:
+            return {"ok": False, "tool": "apply_edit", "path": path, "error": reason}
+        current = self.workspace.get(path, "").replace("\r\n", "\n")
         self.reads.clear()
         if not old_n:
             self.workspace[path] = new_n
@@ -281,9 +307,11 @@ class AgenticSandboxSession:
         runtime_bin = self.docker_bin or find_docker_binary()
         image = self.images.get(runtime_hint, "") if runtime_hint else ""
         if runtime_bin and image:
-            res = run_command_in_container(runtime_bin, self.workspace, cmd, image)
-            if res.get("exit_code") in (-1, 125, 126, 127):
+            res = run_command_in_container(runtime_bin, self.workspace, cmd, image, denied_paths=self.denied_paths)
+            if res.get("exit_code") in (125, 126):
                 res.update(status="unverified", reason="container_or_harness_unavailable")
+            elif res.get("timeout"):
+                res.update(status="timeout", reason="test_timeout")
         else:
             return {
                 "ok": False,
@@ -308,13 +336,21 @@ def compact_history(
     session: AgenticSandboxSession,
     invoke: Callable[[list[dict[str, str]]], ProviderResponse],
 ) -> None:
-    """Replace older pairs only after a valid, smaller summary. Keep two raw pairs."""
+    """Replace older pairs only after a valid, smaller summary. Keep two raw pairs and avoid adjacent user roles."""
     old = messages[prefix:-4]
     pairs = old[len(old) % 2:]  # An earlier summary occupies one message.
     if len(pairs) < 4:
         return
-    request = messages[:-4] + [{"role": "user", "content": SUMMARY_REQUEST}]
-    summary = invoke(request).parsed
+    # Avoid consecutive user roles when requesting the summary from strict chat templates.
+    summary_history = list(messages[:-4])
+    if summary_history and summary_history[-1]["role"] == "user":
+        summary_history[-1] = {
+            "role": "user",
+            "content": summary_history[-1]["content"] + "\n\n" + SUMMARY_REQUEST,
+        }
+    else:
+        summary_history.append({"role": "user", "content": SUMMARY_REQUEST})
+    summary = invoke(summary_history).parsed
     fields = ("investigated_facts", "files_inspected", "candidate_findings", "open_questions")
     if not all(isinstance(summary.get(k), list) for k in fields) or not any(summary[k] for k in fields):
         return
@@ -338,7 +374,10 @@ def compact_history(
     if len(content) < sum(len(m["content"]) for m in old):
         session.archive.update(archive)
         session.reads.clear()
-        messages[prefix:-4] = [{"role": "user", "content": content}]
+        # Use role='assistant' when preceded by 'user' so strict alternating-role templates stay valid.
+        prev_role = messages[prefix - 1]["role"] if prefix > 0 else "system"
+        summary_role = "assistant" if prev_role == "user" else "user"
+        messages[prefix:-4] = [{"role": summary_role, "content": content}]
 
 
 def run_agentic_loop(

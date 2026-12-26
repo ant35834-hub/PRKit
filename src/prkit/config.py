@@ -11,6 +11,7 @@ Trust boundary:
 """
 from __future__ import annotations
 
+import json
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -28,7 +29,9 @@ SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
 SAFE_REL_PATH_RE = re.compile(r"^[A-Za-z0-9_./-]{1,240}$")
-SAFE_IMAGE_RE = re.compile(r"^[a-z0-9._/-]+@sha256:[a-f0-9]{64}$")
+SAFE_IMAGE_RE = re.compile(
+    r"^[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*(?::[A-Za-z0-9_.-]+)?@sha256:[a-f0-9]{64}$"
+)
 
 SUPPORTED_ADAPTERS = frozenset(
     {"openai", "openrouter", "anthropic", "gemini", "opencode_go", "openai_compatible", "local", "mock"}
@@ -100,6 +103,9 @@ class RepoEnrollment:
     required_jobs: tuple[str, ...] = ()
     trusted_runners: dict[str, tuple[str, ...]] = field(default_factory=dict)
     sandbox_enabled: bool = False
+    agent_sandbox_enabled: bool = True
+    max_auto_rounds: int = 1
+    denied_paths: tuple[str, ...] = ()
     allow_ambient_env_github_token: bool = False
     state_dir: str = ""
 
@@ -145,6 +151,8 @@ class AgentConfig:
     guides: tuple[str, ...] = ()
     paths: tuple[str, ...] = ()
     exclude_paths: tuple[str, ...] = ()
+    denied_paths: tuple[str, ...] = ()
+    sandbox_enabled: bool = True
     pr_trigger: str = "manual"
     audit_enabled: bool = True
     max_findings: int = 0
@@ -173,6 +181,8 @@ class ProjectManifest:
     recovery_paths: tuple[str, ...] = ()
     guides: dict[str, tuple[str, ...]] = field(default_factory=dict)
     agents: dict[str, AgentConfig] = field(default_factory=dict)
+    denied_paths: tuple[str, ...] = ()
+    agent_sandbox_enabled: bool = True
     audit: AuditConfig = field(default_factory=AuditConfig)
     test_profiles: dict[str, TestProfileConfig] = field(default_factory=dict)
     pool: str = ""
@@ -180,6 +190,15 @@ class ProjectManifest:
 
     def get_agent(self, name: str) -> AgentConfig | None:
         return self.agents.get(name)
+
+    def effective_denied_paths(self, role_name: str = "", operator_denied: tuple[str, ...] = ()) -> tuple[str, ...]:
+        seen: list[str] = []
+        agent = self.agents.get(role_name) if role_name else None
+        for src in (operator_denied, self.denied_paths, agent.denied_paths if agent else ()):
+            for p in src:
+                if p not in seen:
+                    seen.append(p)
+        return tuple(seen)
 
     def effective_guides(self, role_name: str) -> tuple[str, ...]:
         seen: list[str] = []
@@ -390,6 +409,10 @@ def parse_registry(data: dict[str, Any]) -> dict[tuple[str, int, int], RepoEnrol
                 if not isinstance(names, list):
                     raise ConfigError(f"Invalid trusted_runners for {plat}")
                 trusted_runners[str(plat)] = tuple(str(n) for n in names)
+        max_auto_rounds = item.get("max_auto_rounds", 1)
+        if not isinstance(max_auto_rounds, int) or isinstance(max_auto_rounds, bool) or max_auto_rounds < 1:
+            raise ConfigError(f"max_auto_rounds must be a positive integer for {full_name}")
+        denied_paths = _validate_glob_list(item.get("denied_paths", []), f"repos.{full_name}.denied_paths")
         entry = RepoEnrollment(
             host=host,
             installation_id=inst_id,
@@ -411,6 +434,9 @@ def parse_registry(data: dict[str, Any]) -> dict[tuple[str, int, int], RepoEnrol
             required_jobs=tuple(str(j) for j in item.get("required_jobs", [])),
             trusted_runners=trusted_runners,
             sandbox_enabled=bool(item.get("sandbox_enabled", False)),
+            agent_sandbox_enabled=bool(item.get("agent_sandbox_enabled", True)),
+            max_auto_rounds=max_auto_rounds,
+            denied_paths=denied_paths,
             allow_ambient_env_github_token=bool(item.get("allow_ambient_env_github_token", False)),
             state_dir=str(item.get("state_dir", "")),
         )
@@ -536,6 +562,7 @@ def parse_project_manifest(
                 a_guides.append(p.strip().replace("\\", "/"))
             a_paths = _validate_glob_list(raw_cfg.get("paths", []), f"agents.{agent_name}.paths")
             a_excludes = _validate_glob_list(raw_cfg.get("exclude_paths", []), f"agents.{agent_name}.exclude_paths")
+            a_denied = _validate_glob_list(raw_cfg.get("denied_paths", []), f"agents.{agent_name}.denied_paths")
             a_max_findings = raw_cfg.get("max_findings", 0)
             if not isinstance(a_max_findings, int) or a_max_findings < 0:
                 raise ConfigError(f"max_findings for agent {agent_name!r} must be >= 0 (0 = unlimited)")
@@ -561,6 +588,8 @@ def parse_project_manifest(
                 guides=tuple(a_guides),
                 paths=a_paths,
                 exclude_paths=a_excludes,
+                denied_paths=a_denied,
+                sandbox_enabled=bool(raw_cfg.get("sandbox_enabled", True)),
                 pr_trigger=a_trigger,
                 audit_enabled=bool(raw_cfg.get("audit_enabled", True)),
                 max_findings=a_max_findings,
@@ -683,6 +712,8 @@ def parse_project_manifest(
     if suites and require_e2e_when_suites and not any(s.kind == "e2e" for s in suites):
         raise ConfigError("Managed runner suites must include at least one genuine kind = 'e2e' entry")
 
+    denied_paths = _validate_glob_list(data.get("denied_paths", []), "denied_paths")
+    agent_sandbox_enabled = bool(data.get("agent_sandbox_enabled", True))
     return ProjectManifest(
         schema=schema,
         base=base,
@@ -691,6 +722,8 @@ def parse_project_manifest(
         recovery_paths=recovery_paths,
         guides=guides,
         agents=agents,
+        denied_paths=denied_paths,
+        agent_sandbox_enabled=agent_sandbox_enabled,
         audit=audit_cfg,
         test_profiles=test_profiles,
         pool=pool,
@@ -704,6 +737,227 @@ def load_project_manifest(repo_root: Path) -> ProjectManifest:
     guides_path = repo_root / ".prkit" / "guides.toml"
     extra_guides = load_toml(guides_path) if guides_path.is_file() else None
     return parse_project_manifest(data, extra_guides=extra_guides)
+
+
+def toml_quote(value: str) -> str:
+    """Serialize a string as a valid TOML 1.0 basic string (safe for Windows backslashes)."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _toml_key(key: str) -> str:
+    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else toml_quote(key)
+
+
+def _toml_str_list(items: tuple[str, ...] | list[str]) -> str:
+    return "[" + ", ".join(toml_quote(x) for x in items) + "]"
+
+
+def render_registry_toml(entries: list[RepoEnrollment]) -> str:
+    """Serialize operator registry entries with proper TOML escaping and full field preservation."""
+    lines = [f"schema = {SCHEMA_VERSION}"]
+    for e in entries:
+        lines.extend([
+            "",
+            "[[repos]]",
+            f"host = {toml_quote(e.host)}",
+            f"installation_id = {int(e.installation_id)}",
+            f"repo_id = {int(e.repo_id)}",
+            f"full_name = {toml_quote(e.full_name)}",
+            f"enabled = {str(e.enabled).lower()}",
+            f"allowed_bases = {_toml_str_list(e.allowed_bases)}",
+            f"external_processing_approved = {str(e.external_processing_approved).lower()}",
+            f"allow_forks = {str(e.allow_forks).lower()}",
+            f"publish_github_summary = {str(e.publish_github_summary).lower()}",
+            f"publish_check_run = {str(e.publish_check_run).lower()}",
+            f"sandbox_enabled = {str(e.sandbox_enabled).lower()}",
+            f"agent_sandbox_enabled = {str(e.agent_sandbox_enabled).lower()}",
+            f"max_auto_rounds = {int(e.max_auto_rounds)}",
+            f"max_usd_per_pr = {float(e.max_usd_per_pr)}",
+            f"max_tokens_per_pr = {int(e.max_tokens_per_pr)}",
+            f"enrolled_at = {int(e.enrolled_at)}",
+        ])
+        if e.denied_paths:
+            lines.append(f"denied_paths = {_toml_str_list(e.denied_paths)}")
+        if e.app_id:
+            lines.append(f"app_id = {int(e.app_id)}")
+        if e.app_key_ref:
+            lines.append(f"app_key_ref = {toml_quote(e.app_key_ref)}")
+        if e.token_ref:
+            lines.append(f"token_ref = {toml_quote(e.token_ref)}")
+        if e.ci_workflow:
+            lines.append(f"ci_workflow = {toml_quote(e.ci_workflow)}")
+        if e.required_jobs:
+            lines.append(f"required_jobs = {_toml_str_list(e.required_jobs)}")
+        if e.state_dir:
+            lines.append(f"state_dir = {toml_quote(e.state_dir)}")
+        if e.allow_ambient_env_github_token:
+            lines.append("allow_ambient_env_github_token = true")
+        if e.trusted_runners:
+            lines.append("")
+            lines.append("[repos.trusted_runners]")
+            for plat, names in sorted(e.trusted_runners.items()):
+                lines.append(f"{_toml_key(plat)} = {_toml_str_list(names)}")
+    return "\n".join(lines) + "\n"
+
+
+def render_profiles_toml(cfg: ProfilesConfig) -> str:
+    """Serialize a ProfilesConfig back to valid TOML preserving all profiles, roles, and images."""
+    lines = [
+        f"effort = {toml_quote(cfg.effort)}",
+        f"workers = {int(cfg.workers)}",
+        f"timeout = {int(cfg.timeout)}",
+        f"cooldown = {int(cfg.cooldown)}",
+        f"max_tokens = {int(cfg.max_tokens)}",
+        f"strict_precision = {str(cfg.strict_precision).lower()}",
+        f"lookup_lines = {int(cfg.lookup_lines)}",
+        f"max_lookups = {int(cfg.max_lookups)}",
+        f"lookup_max_chars = {int(cfg.lookup_max_chars)}",
+        f"diff_max_chars = {int(cfg.diff_max_chars)}",
+        f"lookup_rounds = {int(cfg.lookup_rounds)}",
+    ]
+    if cfg.default_profile:
+        lines.append(f"default_profile = {toml_quote(cfg.default_profile)}")
+    if cfg.roles:
+        lines.extend(["", "[roles]"])
+        for role_name, profile_name in cfg.roles.items():
+            lines.append(f"{_toml_key(role_name)} = {toml_quote(profile_name)}")
+    if cfg.images:
+        lines.extend(["", "[images]"])
+        for runtime, digest in sorted(cfg.images.items()):
+            lines.append(f"{_toml_key(runtime)} = {toml_quote(digest)}")
+    for profile_name, routes in cfg.profiles.items():
+        for r in routes:
+            lines.extend([
+                "",
+                f"[[{_toml_key(profile_name)}]]",
+                f"name = {toml_quote(r.name)}",
+                f"adapter = {toml_quote(r.adapter)}",
+                f"model = {toml_quote(r.model)}",
+            ])
+            if r.api_key_ref:
+                lines.append(f"api_key_ref = {toml_quote(r.api_key_ref)}")
+            if r.base_url:
+                lines.append(f"base_url = {toml_quote(r.base_url)}")
+            if r.endpoint:
+                lines.append(f"endpoint = {toml_quote(r.endpoint)}")
+            if r.reported:
+                lines.append(f"reported = {toml_quote(r.reported)}")
+            if r.thinking:
+                lines.append("thinking = true")
+            if r.service_tier:
+                lines.append(f"service_tier = {toml_quote(r.service_tier)}")
+            if r.effort:
+                lines.append(f"effort = {toml_quote(r.effort)}")
+            if r.allow_remote_private:
+                lines.append("allow_remote_private = true")
+            if r.aliases:
+                lines.append(f"aliases = {_toml_str_list(r.aliases)}")
+            if r.input_cost_per_mtok is not None:
+                lines.append(f"input_cost_per_mtok = {float(r.input_cost_per_mtok)}")
+            if r.output_cost_per_mtok is not None:
+                lines.append(f"output_cost_per_mtok = {float(r.output_cost_per_mtok)}")
+            if r.context_window is not None:
+                lines.append(f"context_window = {int(r.context_window)}")
+            if r.compact_at != 0.55:
+                lines.append(f"compact_at = {float(r.compact_at)}")
+    return "\n".join(lines) + "\n"
+
+
+def render_project_manifest_from_obj(manifest: ProjectManifest) -> str:
+    """Serialize a ProjectManifest cleanly to valid TOML preserving all sections."""
+    lines = [
+        "# PRKit project manifest",
+        f"schema = {manifest.schema}",
+        f"base = {toml_quote(manifest.base)}",
+    ]
+    if manifest.pool:
+        lines.append(f"pool = {toml_quote(manifest.pool)}")
+    lines.append(f"review_profile = {toml_quote(manifest.review_profile)}")
+    lines.append(f"automatic_roles = {_toml_str_list(manifest.automatic_roles)}")
+    if manifest.recovery_paths:
+        lines.append(f"recovery_paths = {_toml_str_list(manifest.recovery_paths)}")
+    if manifest.denied_paths:
+        lines.append(f"denied_paths = {_toml_str_list(manifest.denied_paths)}")
+    if not manifest.agent_sandbox_enabled:
+        lines.append("agent_sandbox_enabled = false")
+    if manifest.guides:
+        lines.extend(["", "[guides]"])
+        for role, paths in manifest.guides.items():
+            lines.append(f"{_toml_key(role)} = {_toml_str_list(paths)}")
+    a = manifest.audit
+    lines.extend([
+        "",
+        "[audit]",
+        f"schedule_utc = {toml_quote(a.schedule_utc)}",
+        f"report_dir = {toml_quote(a.report_dir)}",
+        f"report_filename_format = {toml_quote(a.report_filename_format)}",
+        f"agents = {_toml_str_list(a.agents)}",
+        f"max_usd_per_audit = {float(a.max_usd_per_audit)}",
+        f"max_tokens_per_audit = {int(a.max_tokens_per_audit)}",
+        f"max_files_per_agent = {int(a.max_files_per_agent)}",
+        f"max_chars_per_agent = {int(a.max_chars_per_agent)}",
+        f"lookup_rounds = {int(a.lookup_rounds)}",
+        f"guide_max_chars = {int(a.guide_max_chars)}",
+    ])
+    for name, ag in manifest.agents.items():
+        lines.extend(["", f"[agents.{_toml_key(name)}]"])
+        if ag.role:
+            lines.append(f"role = {toml_quote(ag.role)}")
+        if ag.goal:
+            lines.append(f"goal = {toml_quote(ag.goal)}")
+        if ag.instructions:
+            lines.append(f"instructions = {toml_quote(ag.instructions)}")
+        if ag.effort:
+            lines.append(f"effort = {toml_quote(ag.effort)}")
+        if ag.profile:
+            lines.append(f"profile = {toml_quote(ag.profile)}")
+        lines.append(f"mode = {toml_quote(ag.mode)}")
+        lines.append(f"max_turns = {int(ag.max_turns)}")
+        if ag.test_profiles:
+            lines.append(f"test_profiles = {_toml_str_list(ag.test_profiles)}")
+        if ag.guides:
+            lines.append(f"guides = {_toml_str_list(ag.guides)}")
+        if ag.paths:
+            lines.append(f"paths = {_toml_str_list(ag.paths)}")
+        if ag.exclude_paths:
+            lines.append(f"exclude_paths = {_toml_str_list(ag.exclude_paths)}")
+        if ag.denied_paths:
+            lines.append(f"denied_paths = {_toml_str_list(ag.denied_paths)}")
+        if not ag.sandbox_enabled:
+            lines.append("sandbox_enabled = false")
+        lines.append(f"pr_trigger = {toml_quote(ag.pr_trigger)}")
+        lines.append(f"audit_enabled = {str(ag.audit_enabled).lower()}")
+        if ag.max_findings:
+            lines.append(f"max_findings = {int(ag.max_findings)}")
+    for tp_id, tp in manifest.test_profiles.items():
+        lines.extend([
+            "",
+            f"[test_profiles.{_toml_key(tp_id)}]",
+            f"command = {_toml_str_list(tp.command)}",
+        ])
+        if tp.image:
+            lines.append(f"image = {toml_quote(tp.image)}")
+        lines.extend([
+            f"timeout_s = {int(tp.timeout_s)}",
+            f"memory = {toml_quote(tp.memory)}",
+            f"cpus = {toml_quote(tp.cpus)}",
+            f"pids_limit = {int(tp.pids_limit)}",
+            f"tmpfs_work = {toml_quote(tp.tmpfs_work)}",
+            f"tmpfs_tmp = {toml_quote(tp.tmpfs_tmp)}",
+        ])
+    for s in manifest.suites:
+        lines.extend([
+            "",
+            "[[suite]]",
+            f"id = {toml_quote(s.id)}",
+            f"os = {toml_quote(s.os)}",
+            f"entry = {toml_quote(s.entry)}",
+            f"kind = {toml_quote(s.kind)}",
+        ])
+        if s.requires:
+            lines.append(f"requires = {_toml_str_list(s.requires)}")
+        lines.append(f"timeout_minutes = {int(s.timeout_minutes)}")
+    return "\n".join(lines) + "\n"
 
 
 def render_default_profiles_toml(*, include_mock: bool = False) -> str:

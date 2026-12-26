@@ -18,9 +18,11 @@ import getpass
 import json
 import shlex
 import re
+import string
 import subprocess
 import sys
 import time
+import tomllib
 import uuid
 from pathlib import Path
 from typing import Any
@@ -33,12 +35,13 @@ from prkit.config import (
     ProfilesConfig,
     ProjectManifest,
     load_project_manifest,
+    parse_project_manifest,
 )
-from prkit.errors import ConfigError, PatchError, PolicyError
+from prkit.errors import BudgetExceededError, ConfigError, PatchError, PolicyError
 from prkit.patches import apply_verified_patches, build_patch, is_safe_finding_path, sha256_bytes
 from prkit.providers import ProviderRouter, ReviewSession, error_detail
-from prkit.redact import clean_line, contains_pem_private_key, is_private_path, scrub_markdown
-from prkit.roles import DEFAULT_ROLE_GUIDES, expand_guide_paths, matches_path_scope, safe_lookup
+from prkit.redact import clean_line, contains_pem_private_key, is_private_path
+from prkit.roles import DEFAULT_ROLE_GUIDES, expand_guide_paths, is_denied_path, matches_path_scope, safe_lookup
 from prkit.sandbox import validate_patch_in_sandbox
 from prkit.state import cache_stats, StateStore
 
@@ -103,25 +106,36 @@ def read_git_snapshot(
     ref: str = "HEAD",
     max_file_bytes: int | None = None,
     max_total_bytes: int | None = None,
+    denied_paths: tuple[str, ...] = (),
 ) -> tuple[str, dict[str, str], list[str]]:
     """Read a pinned, read-only text snapshot of tracked files from Git without touching the worktree.
 
-    Only skips ignored build dirs, binary files (null bytes), private secret files, and real PEM
-    private key blocks — no arbitrary file-size or repo-size drops unless explicitly requested.
+    Only skips ignored build dirs, symlinks/submodules, binary files, private secret files,
+    user-configured denied_paths, and real PEM private key blocks.
     Returns (commit_sha, snapshot_dict, omitted_paths).
     """
     commit_sha = _git_run(repo_dir, "rev-parse", "--verify", f"{ref}^{{commit}}").decode("utf-8").strip()
-    raw_tree = _git_run(repo_dir, "ls-tree", "-r", "-z", "--name-only", commit_sha)
-    all_paths = [p.decode("utf-8", "replace") for p in raw_tree.split(b"\0") if p]
+    raw_tree = _git_run(repo_dir, "ls-tree", "-r", "-z", commit_sha)
 
     eligible: list[str] = []
     omitted: list[str] = []
-    for rel in all_paths:
+    for entry in raw_tree.split(b"\0"):
+        if not entry:
+            continue
+        meta, sep, raw_path = entry.partition(b"\t")
+        if not sep:
+            continue
+        meta_parts = meta.decode("utf-8", "replace").split()
+        rel = raw_path.decode("utf-8", "replace")
+        # Skip non-regular files (gitlinks/submodules 160000, symlinks 120000, trees).
+        if len(meta_parts) < 2 or meta_parts[1] != "blob" or meta_parts[0] not in ("100644", "100755"):
+            omitted.append(rel)
+            continue
         parts = rel.split("/")
         if any(part in IGNORED_DIRS for part in parts[:-1]):
             omitted.append(rel)
             continue
-        if is_private_path(rel, exclude_lockfiles=True):
+        if is_private_path(rel, exclude_lockfiles=True) or is_denied_path(rel, denied_paths):
             omitted.append(rel)
             continue
         if Path(rel).suffix.lower() in BINARY_ASSET_EXTS:
@@ -146,10 +160,21 @@ def read_git_snapshot(
         header = raw_batch[pos:nl].decode("utf-8", "replace")
         pos = nl + 1
         tokens = header.split()
-        if len(tokens) < 3 or tokens[1] != "blob":
+        if len(tokens) < 2:
+            omitted.append(rel)
+            continue
+        if tokens[1] == "missing":
+            omitted.append(rel)
+            continue
+        if len(tokens) < 3:
             omitted.append(rel)
             continue
         size = int(tokens[2])
+        if tokens[1] != "blob":
+            # Advance past non-blob object body (e.g. commit/tag) so subsequent entries stay aligned.
+            pos += size + 1
+            omitted.append(rel)
+            continue
         content_bytes = raw_batch[pos : pos + size]
         pos += size + 1  # skip trailing newline after blob
         if pos > raw_len + 1:
@@ -193,15 +218,16 @@ def select_agent_files(
     agent: AgentConfig | None,
     *,
     cli_paths: tuple[str, ...] = (),
+    denied_paths: tuple[str, ...] = (),
 ) -> list[str]:
     """Select files in the repository matching an agent's configured paths and CLI path filter."""
     include = agent.paths if agent else ()
     exclude = agent.exclude_paths if agent else ()
     matched: list[str] = []
     for rel in sorted(snapshot.keys()):
-        if cli_paths and not matches_path_scope(rel, cli_paths, ()):
+        if cli_paths and not matches_path_scope(rel, cli_paths, (), denied_paths):
             continue
-        if matches_path_scope(rel, include, exclude):
+        if matches_path_scope(rel, include, exclude, denied_paths):
             matched.append(rel)
     # Prioritize primary source code over configs/docs when bounding initial context
     matched.sort(key=lambda p: (0 if Path(p).suffix.lower() in SOURCE_PRIORITY_EXTS else 1, p))
@@ -220,6 +246,7 @@ def build_audit_messages(
     max_chars: int = 0,
     guide_max_chars: int = 0,
     agentic_mode: bool = False,
+    denied_paths: tuple[str, ...] = (),
 ) -> list[dict[str, str]]:
     """Construct prompt-injection-resistant messages for a read-only codebase audit agent."""
     role_title = (agent.role if agent and agent.role else agent_name)
@@ -282,7 +309,7 @@ def build_audit_messages(
 
     guides_payload: dict[str, str] = {}
     truncated_guides: list[str] = []
-    for gpath in expand_guide_paths(guide_paths, snapshot):
+    for gpath in expand_guide_paths(guide_paths, snapshot, denied_paths=denied_paths):
         cleaned = "\n".join(clean_line(x) for x in snapshot[gpath].splitlines())
         if guide_max_chars > 0 and len(cleaned) > guide_max_chars:
             truncated_guides.append(gpath)
@@ -290,10 +317,9 @@ def build_audit_messages(
         else:
             guides_payload[gpath] = cleaned
 
-    # Build numbered source excerpts. In agentic_sandbox mode, bound initial inline excerpts
-    # when max_chars is unset so large repos never overflow provider context limits; agents
-    # still receive the complete assigned_files list and can read any file via tools.
-    if agentic_mode and max_chars <= 0:
+    # Bound default inline excerpts in both fast_diff and agentic_sandbox modes so large repos
+    # never overflow provider context limits; agents still receive the full assigned_files list.
+    if max_chars <= 0:
         max_chars = AGENTIC_DEFAULT_INLINE_CHARS
     excerpts: list[str] = []
     remaining = max_chars
@@ -345,13 +371,30 @@ def build_audit_messages(
     ]
 
 
+_ALLOWED_REPORT_KEYS = frozenset({"day", "month", "year", "date"})
+
+
 def format_report_filename(audit_cfg: AuditConfig, audit_date: dt.date) -> str:
-    return audit_cfg.report_filename_format.format(
-        day=audit_date.day,
-        month=audit_date.month,
-        year=audit_date.year,
-        date=audit_date.isoformat(),
-    )
+    fmt = audit_cfg.report_filename_format
+    for _, field_name, _, _ in string.Formatter().parse(fmt):
+        if field_name is None:
+            continue
+        if field_name not in _ALLOWED_REPORT_KEYS:
+            raise ConfigError(
+                f"Invalid placeholder {{{field_name}}} in report_filename_format; allowed: {sorted(_ALLOWED_REPORT_KEYS)}"
+            )
+    try:
+        name = fmt.format(
+            day=audit_date.day,
+            month=audit_date.month,
+            year=audit_date.year,
+            date=audit_date.isoformat(),
+        )
+    except (ValueError, KeyError, IndexError) as exc:
+        raise ConfigError(f"Invalid report_filename_format {fmt!r}: {exc}") from exc
+    if not name or "/" in name or "\\" in name or ".." in name:
+        raise ConfigError(f"Unsafe rendered audit report filename: {name!r}")
+    return name
 
 
 def render_audit_markdown(
@@ -550,18 +593,35 @@ class AuditEngine:
         out_path: Path | None = None,
         external_approved: bool = False,
         sandbox_enabled: bool = False,
+        agent_sandbox_enabled: bool = True,
+        denied_paths: tuple[str, ...] = (),
         manifest: ProjectManifest | None = None,
     ) -> dict[str, Any]:
         """Run a read-only multi-agent codebase audit and write the Markdown report."""
         repo_dir = repo_dir.resolve()
-        if manifest is None and (repo_dir / ".prkit" / "project.toml").is_file():
-            manifest = load_project_manifest(repo_dir)
-        audit_cfg = manifest.audit if manifest else AuditConfig()
-        date_val = audit_date or dt.datetime.now(dt.timezone.utc).date()
-
-        commit_sha, snapshot, omitted = read_git_snapshot(repo_dir, ref=ref)
+        commit_sha, snapshot, omitted = read_git_snapshot(repo_dir, ref=ref, denied_paths=denied_paths)
         if not snapshot:
             raise PolicyError("No auditable text files found in repository snapshot")
+
+        # Load manifest from the pinned ref snapshot so audits match the audited commit.
+        if manifest is None:
+            raw_proj = snapshot.get(".prkit/project.toml")
+            if raw_proj:
+                raw_guides = snapshot.get(".prkit/guides.toml")
+                manifest = parse_project_manifest(
+                    tomllib.loads(raw_proj),
+                    extra_guides=tomllib.loads(raw_guides) if raw_guides else None,
+                    require_e2e_when_suites=False,
+                )
+        audit_cfg = manifest.audit if manifest else AuditConfig()
+        date_val = audit_date or dt.datetime.now(dt.timezone.utc).date()
+        # Validate report filename format before making any paid LLM calls.
+        report_filename = format_report_filename(audit_cfg, date_val)
+
+        global_denied = manifest.effective_denied_paths("", denied_paths) if manifest else denied_paths
+        snapshot = {p: v for p, v in snapshot.items() if not is_denied_path(p, global_denied)}
+        if not snapshot:
+            raise PolicyError("No auditable text files found after applying denied_paths")
 
         source_lines = {p: text.splitlines() for p, text in snapshot.items()}
         effective_repo_key = repo_key or repo_dir.name
@@ -582,9 +642,24 @@ class AuditEngine:
             raise ConfigError("No audit agents configured")
 
         try:
+            def _check_audit_budget() -> None:
+                totals = self.state.audit_usage_totals(audit_id)
+                if audit_cfg.max_usd_per_audit > 0 and totals["cost_usd"] >= audit_cfg.max_usd_per_audit:
+                    raise BudgetExceededError(
+                        f"Audit {audit_id} spend (${totals['cost_usd']:.4f}) reached limit (${audit_cfg.max_usd_per_audit:.2f})"
+                    )
+                if audit_cfg.max_tokens_per_audit > 0 and totals["total_tokens"] >= audit_cfg.max_tokens_per_audit:
+                    raise BudgetExceededError(
+                        f"Audit {audit_id} token usage ({totals['total_tokens']}) reached limit ({audit_cfg.max_tokens_per_audit})"
+                    )
+
             def run_one_agent(agent_name: str) -> tuple[str, dict[str, Any]]:
+                _check_audit_budget()
                 agent_cfg = manifest.get_agent(agent_name) if manifest else None
-                assigned = select_agent_files(snapshot, agent_cfg, cli_paths=cli_paths)
+                role_denied = manifest.effective_denied_paths(agent_name, denied_paths) if manifest else denied_paths
+                role_snapshot = {p: v for p, v in snapshot.items() if not is_denied_path(p, role_denied)}
+                role_source_lines = {p: lns for p, lns in source_lines.items() if not is_denied_path(p, role_denied)}
+                assigned = select_agent_files(role_snapshot, agent_cfg, cli_paths=cli_paths, denied_paths=role_denied)
                 effective_effort = (agent_cfg.effort if agent_cfg and agent_cfg.effort else self.profiles.effort)
                 if not assigned:
                     self.state.upsert_audit_agent_run(
@@ -601,17 +676,23 @@ class AuditEngine:
 
                 guide_paths = manifest.effective_guides(agent_name) if manifest else ()
                 is_agentic = bool(agent_cfg and agent_cfg.mode == "agentic_sandbox")
+                effective_agent_sb = (
+                    agent_sandbox_enabled
+                    and (manifest.agent_sandbox_enabled if manifest else True)
+                    and (agent_cfg.sandbox_enabled if agent_cfg else True)
+                )
                 messages = build_audit_messages(
                     agent_name=agent_name,
                     agent=agent_cfg,
                     assigned_files=assigned,
-                    snapshot=snapshot,
+                    snapshot=role_snapshot,
                     guide_paths=guide_paths,
                     focus=focus,
                     max_files=audit_cfg.max_files_per_agent,
                     max_chars=audit_cfg.max_chars_per_agent,
                     guide_max_chars=audit_cfg.guide_max_chars,
                     agentic_mode=is_agentic,
+                    denied_paths=role_denied,
                 )
 
                 session_id = f"prkit-audit-{audit_id}-{agent_name}"
@@ -620,16 +701,19 @@ class AuditEngine:
                     or (manifest.review_profile if manifest and agent_name not in self.profiles.roles else None)
                 )
 
+                agent_tp = (
+                    {k: v for k, v in manifest.test_profiles.items() if not agent_cfg or not agent_cfg.test_profiles or k in agent_cfg.test_profiles}
+                    if manifest else {}
+                )
                 if is_agentic:
-                    agent_tp = (
-                        {k: v for k, v in manifest.test_profiles.items() if not agent_cfg.test_profiles or k in agent_cfg.test_profiles}
-                        if manifest else {}
-                    )
                     sb_session = AgenticSandboxSession(
-                        snapshot=snapshot,
+                        snapshot=role_snapshot,
                         images=self.profiles.images,
                         test_profiles=agent_tp,
-                        sandbox_enabled=True,
+                        sandbox_enabled=effective_agent_sb,
+                        write_paths=agent_cfg.paths if agent_cfg else (),
+                        exclude_paths=agent_cfg.exclude_paths if agent_cfg else (),
+                        denied_paths=role_denied,
                     )
                 else:
                     sb_session = None
@@ -643,8 +727,9 @@ class AuditEngine:
                         session=sb_session,
                         usage=usage,
                         lookup=lambda queries: safe_lookup(
-                            source_lines, queries, max_queries=self.profiles.max_lookups,
+                            role_source_lines, queries, max_queries=self.profiles.max_lookups,
                             window_lines=self.profiles.lookup_lines, max_chars=self.profiles.lookup_max_chars,
+                            denied_paths=role_denied,
                         ),
                         max_turns=agent_cfg.max_turns if is_agentic else audit_cfg.lookup_rounds,
                         external_approved=external_approved,
@@ -691,7 +776,7 @@ class AuditEngine:
                     if agent_cfg and agent_cfg.max_findings > 0
                     else final_resp.parsed["findings"]
                 )
-                diagnosis = scrub_markdown(str(final_resp.parsed.get("diagnosis", "")))
+                diagnosis = clean_line(str(final_resp.parsed.get("diagnosis", "")))
 
                 normalized: list[dict[str, Any]] = []
                 for idx, item in enumerate(raw_findings, start=1):
@@ -700,7 +785,7 @@ class AuditEngine:
                     fpath = item.get("path", "")
                     fline = item.get("line", 1)
                     evidence = str(item.get("evidence") or item.get("body") or "").strip()
-                    if not isinstance(fpath, str) or not is_safe_finding_path(fpath) or not isinstance(fline, int) or not evidence:
+                    if not isinstance(fpath, str) or not is_safe_finding_path(fpath) or is_denied_path(fpath, role_denied) or not isinstance(fline, int) or not evidence:
                         continue
                     sev = str(item.get("severity", "medium")).lower()
                     if sev not in VALID_SEVERITIES:
@@ -717,10 +802,10 @@ class AuditEngine:
                         "severity": sev,
                         "path": fpath,
                         "line": fline,
-                        "evidence": scrub_markdown(evidence),
-                        "reproduction": scrub_markdown(str(item.get("reproduction", ""))),
-                        "consequence": scrub_markdown(str(item.get("consequence", ""))),
-                        "proposed_fix": scrub_markdown(str(item.get("proposed_fix", ""))),
+                        "evidence": clean_line(evidence),
+                        "reproduction": clean_line(str(item.get("reproduction", ""))),
+                        "consequence": clean_line(str(item.get("consequence", ""))),
+                        "proposed_fix": clean_line(str(item.get("proposed_fix", ""))),
                         "patch_sha256": "",
                         "patch_files": [],
                         "patch_outputs": {},
@@ -729,14 +814,15 @@ class AuditEngine:
                         "validation_detail": {
                             "status": "unverified",
                             "reason": "no_patch",
-                            **({"agent_test_runs": agent_test_history} if agent_test_history else {}),
                         },
                     }
 
                     edits = item.get("edits")
                     if edits:
                         try:
-                            diff_bytes, changed_map, test_id = build_patch(snapshot, edits)
+                            if any(isinstance(e, dict) and is_denied_path(str(e.get("path", "")), role_denied) for e in edits):
+                                raise PatchError("Edit targets a denied path")
+                            diff_bytes, changed_map, test_id = build_patch(role_snapshot, edits)
                             (audit_dir / f"{fid}.patch").write_bytes(diff_bytes)
                             record["patch_sha256"] = sha256_bytes(diff_bytes)
                             record["patch_files"] = sorted(changed_map.keys())
@@ -745,11 +831,12 @@ class AuditEngine:
                             }
                             record["test_id"] = test_id
                             val = validate_patch_in_sandbox(
-                                snapshot,
+                                role_snapshot,
                                 changed_map,
                                 self.profiles.images,
                                 enabled=sandbox_enabled,
-                                test_profiles=(manifest.test_profiles if manifest else None),
+                                test_profiles=(agent_tp or None),
+                                denied_paths=role_denied,
                             )
                             if agent_test_history:
                                 val["agent_test_runs"] = agent_test_history
@@ -803,12 +890,23 @@ class AuditEngine:
                     self.state.save_audit_finding(audit_id, f)
                     all_findings.append(f)
 
-            # Determine report path and write Markdown report
+            # Determine report path and write Markdown report (avoid silently overwriting same-day reports)
             if out_path is not None:
                 report_path = out_path.resolve()
             else:
-                report_filename = format_report_filename(audit_cfg, date_val)
-                report_path = (repo_dir / audit_cfg.report_dir / report_filename).resolve()
+                base_report_dir = (repo_dir / audit_cfg.report_dir).resolve()
+                report_path = (base_report_dir / report_filename).resolve()
+                try:
+                    report_path.relative_to(repo_dir)
+                except ValueError as exc:
+                    raise ConfigError(f"Audit report path escapes repository root: {audit_cfg.report_dir}") from exc
+                if report_path.exists():
+                    stem = Path(report_filename).stem
+                    suffix = Path(report_filename).suffix or ".md"
+                    n = 2
+                    while (base_report_dir / f"{stem}-{n}{suffix}").exists():
+                        n += 1
+                    report_path = base_report_dir / f"{stem}-{n}{suffix}"
             report_path.parent.mkdir(parents=True, exist_ok=True)
 
             summary = (
@@ -872,10 +970,16 @@ class AuditEngine:
             )
             raise
 
-    def resolve_audit_id(self, audit_id: str = "", *, repo_key: str | None = None) -> str:
+    def resolve_audit_id(
+        self,
+        audit_id: str = "",
+        *,
+        repo_key: str | None = None,
+        repo_path: str | None = None,
+    ) -> str:
         if audit_id:
             return audit_id
-        latest = self.state.latest_audit_run(repo_key=repo_key)
+        latest = self.state.latest_audit_run(repo_key=repo_key, repo_path=repo_path)
         if not latest:
             raise ConfigError("No codebase audit runs found; run `prkit audit run` first")
         return str(latest["audit_id"])
@@ -1010,7 +1114,7 @@ class AuditEngine:
             if (target_repo / ".prkit" / "project.toml").is_file():
                 try:
                     base_b = load_project_manifest(target_repo).base
-                    protected = ("", base_b)
+                    protected = tuple(dict.fromkeys(("", base_b, "main", "master")))
                 except Exception:
                     pass
             apply_result = apply_verified_patches(

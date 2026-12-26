@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import getpass
+import hashlib
 import json
 import re
 import time
@@ -25,7 +26,7 @@ from prkit.github import GitHubClient
 from prkit.patches import apply_verified_patches, build_patch, is_safe_finding_path, sha256_bytes
 from prkit.providers import ProviderRouter, ReviewSession, error_detail
 from prkit.redact import clean_line, scrub_markdown
-from prkit.roles import build_messages, prepare_diff, safe_lookup, select_roles
+from prkit.roles import build_messages, is_denied_path, prepare_diff, safe_lookup, select_roles
 from prkit.sandbox import validate_patch_in_sandbox
 from prkit.state import cache_stats, RepoScope, StateStore
 
@@ -110,6 +111,15 @@ class ReviewEngine:
         if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", head_sha) or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", base_sha):
             raise PolicyError("PR head or base SHA is invalid")
 
+        # Enforce total per-PR budget BEFORE claiming a round lease so BudgetExceededError
+        # never leaves a round stuck in 'reviewing' for 15 minutes.
+        self.state.check_budget(
+            scope,
+            pr_number,
+            max_usd=enrollment.max_usd_per_pr,
+            max_tokens=enrollment.max_tokens_per_pr,
+        )
+
         marker = f"<!-- prkit-review-v{SCHEMA_VERSION}:{enrollment.repo_id}:{pr_number}:{request_id}:{head_sha} -->"
         acquired, round_row = self.state.claim_round(
             scope,
@@ -125,14 +135,6 @@ class ReviewEngine:
         if not acquired:
             return self.get_round_view(enrollment, pr_number, request_id)
 
-        # Enforce total per-PR budget before spending tokens
-        self.state.check_budget(
-            scope,
-            pr_number,
-            max_usd=enrollment.max_usd_per_pr,
-            max_tokens=enrollment.max_tokens_per_pr,
-        )
-
         round_dir = self._round_dir(scope, pr_number, request_id)
         round_dir.mkdir(parents=True, exist_ok=True)
         effective_role = explicit_role or (round_row["role_filter"] or None)
@@ -140,18 +142,28 @@ class ReviewEngine:
 
         try:
             files = self.github.list_pr_files(enrollment.full_name, pr_number)
-            diff_text, allowed_lines, omitted_files = prepare_diff(files, max_chars=self.profiles.diff_max_chars)
+            head_snapshot = self.github.get_snapshot(enrollment.full_name, head_sha)
+            base_snapshot = self.github.get_snapshot(enrollment.full_name, base_sha)
+            manifest = self._load_trusted_manifest(base_snapshot)
+
+            global_denied = manifest.effective_denied_paths("", enrollment.denied_paths) if manifest else enrollment.denied_paths
+            head_snapshot = {p: v for p, v in head_snapshot.items() if not is_denied_path(p, global_denied)}
+            base_snapshot = {p: v for p, v in base_snapshot.items() if not is_denied_path(p, global_denied)}
+            diff_text, allowed_lines, omitted_files = prepare_diff(
+                files, max_chars=self.profiles.diff_max_chars, denied_paths=global_denied
+            )
             if not diff_text:
                 raise PolicyError("PR diff is empty or all changed files were excluded by privacy filters")
 
-            changed_set = {json.loads(line)[0] for line in diff_text.splitlines() if line.strip()}
+            # Use all non-denied changed paths (not only those fitting in diff_max_chars) for role selection.
+            changed_set = {
+                str(e.get("filename", ""))
+                for e in files
+                if e.get("filename") and not is_denied_path(str(e.get("filename", "")), global_denied)
+            }
             missing_files = max(0, int(pr.get("changed_files", len(files))) - len(files))
 
-            head_snapshot = self.github.get_snapshot(enrollment.full_name, head_sha)
-            base_snapshot = self.github.get_snapshot(enrollment.full_name, base_sha)
             source_lines = {p: text.splitlines() for p, text in head_snapshot.items()}
-
-            manifest = self._load_trusted_manifest(base_snapshot)
             roles = select_roles(manifest, changed_set, explicit_role=effective_role)
 
             # Reuse already-completed role runs when resuming an incomplete round
@@ -167,15 +179,20 @@ class ReviewEngine:
                     return role, json.loads(cache_file.read_text(encoding="utf-8"))
 
                 agent_cfg = manifest.get_agent(role) if manifest else None
+                role_denied = manifest.effective_denied_paths(role, enrollment.denied_paths) if manifest else enrollment.denied_paths
+                role_source_lines = {p: lns for p, lns in source_lines.items() if not is_denied_path(p, role_denied)}
+                role_head_snapshot = {p: v for p, v in head_snapshot.items() if not is_denied_path(p, role_denied)}
+                role_base_snapshot = {p: v for p, v in base_snapshot.items() if not is_denied_path(p, role_denied)}
                 guide_paths = manifest.effective_guides(role) if manifest else ()
                 role_diff_text = diff_text
                 role_allowed_lines = allowed_lines
-                if agent_cfg and (agent_cfg.paths or agent_cfg.exclude_paths):
+                if role_denied != global_denied or (agent_cfg and (agent_cfg.paths or agent_cfg.exclude_paths)):
                     role_diff_text, role_allowed_lines, _ = prepare_diff(
                         files,
                         max_chars=self.profiles.diff_max_chars,
-                        include_paths=agent_cfg.paths,
-                        exclude_paths=agent_cfg.exclude_paths,
+                        include_paths=agent_cfg.paths if agent_cfg else (),
+                        exclude_paths=agent_cfg.exclude_paths if agent_cfg else (),
+                        denied_paths=role_denied,
                     )
                     if not role_diff_text:
                         self.state.upsert_role_run(
@@ -193,11 +210,16 @@ class ReviewEngine:
                         return role, role_out
 
                 is_agentic = bool(agent_cfg and agent_cfg.mode == "agentic_sandbox")
+                effective_agent_sb = (
+                    enrollment.agent_sandbox_enabled
+                    and (manifest.agent_sandbox_enabled if manifest else True)
+                    and (agent_cfg.sandbox_enabled if agent_cfg else True)
+                )
                 messages = build_messages(
                     role=role,
                     diff_text=role_diff_text,
-                    source_lines=source_lines,
-                    base_snapshot=base_snapshot,
+                    source_lines=role_source_lines,
+                    base_snapshot=role_base_snapshot,
                     guide_paths=guide_paths,
                     focus=effective_focus,
                     agent=agent_cfg,
@@ -205,9 +227,11 @@ class ReviewEngine:
                     max_lookups=self.profiles.max_lookups,
                     lookup_max_chars=self.profiles.lookup_max_chars,
                     guide_max_chars=(manifest.audit.guide_max_chars if manifest else 0),
+                    lookup_rounds=self.profiles.lookup_rounds,
+                    agentic_mode=is_agentic,
+                    denied_paths=role_denied,
+                    agentic_contract=AGENTIC_TOOL_CONTRACT if is_agentic else "",
                 )
-                if is_agentic:
-                    messages[0]["content"] += "\n\n" + AGENTIC_TOOL_CONTRACT
                 session_id = f"prkit-{enrollment.repo_id}-{pr_number}-{head_sha[:12]}-{request_id}-{role}"
                 profile_override = (
                     (agent_cfg.profile if agent_cfg and agent_cfg.profile else None)
@@ -215,16 +239,19 @@ class ReviewEngine:
                 )
                 effort_override = (agent_cfg.effort if agent_cfg and agent_cfg.effort else None)
 
+                agent_tp = (
+                    {k: v for k, v in manifest.test_profiles.items() if not agent_cfg or not agent_cfg.test_profiles or k in agent_cfg.test_profiles}
+                    if manifest else {}
+                )
                 if is_agentic:
-                    agent_tp = (
-                        {k: v for k, v in manifest.test_profiles.items() if not agent_cfg.test_profiles or k in agent_cfg.test_profiles}
-                        if manifest else {}
-                    )
                     sb_session = AgenticSandboxSession(
-                        snapshot=head_snapshot,
+                        snapshot=role_head_snapshot,
                         images=self.profiles.images,
                         test_profiles=agent_tp,
-                        sandbox_enabled=True,
+                        sandbox_enabled=effective_agent_sb,
+                        write_paths=agent_cfg.paths if agent_cfg else (),
+                        exclude_paths=agent_cfg.exclude_paths if agent_cfg else (),
+                        denied_paths=role_denied,
                     )
                 else:
                     sb_session = None
@@ -238,8 +265,9 @@ class ReviewEngine:
                         session=sb_session,
                         usage=usage,
                         lookup=lambda queries: safe_lookup(
-                            source_lines, queries, max_queries=self.profiles.max_lookups,
+                            role_source_lines, queries, max_queries=self.profiles.max_lookups,
                             window_lines=self.profiles.lookup_lines, max_chars=self.profiles.lookup_max_chars,
+                            denied_paths=role_denied,
                         ),
                         max_turns=agent_cfg.max_turns if is_agentic else self.profiles.lookup_rounds,
                         external_approved=enrollment.external_processing_approved,
@@ -288,8 +316,9 @@ class ReviewEngine:
                     if agent_cfg and agent_cfg.max_findings > 0
                     else final_resp.parsed["findings"]
                 )
-                diagnosis = scrub_markdown(str(final_resp.parsed.get("diagnosis", "")))
+                diagnosis = clean_line(str(final_resp.parsed.get("diagnosis", "")))
                 role_tag = role[:3] if role in ("security", "integration", "recovery") else role
+                req_tag = hashlib.sha256(request_id.encode("utf-8")).hexdigest()[:6]
 
                 normalized: list[dict[str, Any]] = []
                 for idx, item in enumerate(raw_findings, start=1):
@@ -298,23 +327,23 @@ class ReviewEngine:
                     fpath = item.get("path", "")
                     fline = item.get("line", 1)
                     evidence = str(item.get("evidence") or item.get("body") or "").strip()
-                    if not isinstance(fpath, str) or not is_safe_finding_path(fpath) or not isinstance(fline, int) or not evidence:
+                    if not isinstance(fpath, str) or not is_safe_finding_path(fpath) or is_denied_path(fpath, role_denied) or not isinstance(fline, int) or not evidence:
                         continue
                     sev = str(item.get("severity", "medium")).lower()
                     if sev not in VALID_SEVERITIES:
                         sev = "medium"
 
-                    fid = f"F-{role_tag}-{idx}" if request_id == "initial" else f"F-{request_id[:6]}-{role_tag}-{idx}"
+                    fid = f"F-{role_tag}-{idx}" if request_id == "initial" else f"F-{req_tag}-{role_tag}-{idx}"
                     record: dict[str, Any] = {
                         "id": fid,
                         "role": role,
                         "severity": sev,
                         "path": fpath,
                         "line": fline,
-                        "evidence": scrub_markdown(evidence),
-                        "reproduction": scrub_markdown(str(item.get("reproduction", ""))),
-                        "consequence": scrub_markdown(str(item.get("consequence", ""))),
-                        "proposed_fix": scrub_markdown(str(item.get("proposed_fix", ""))),
+                        "evidence": clean_line(evidence),
+                        "reproduction": clean_line(str(item.get("reproduction", ""))),
+                        "consequence": clean_line(str(item.get("consequence", ""))),
+                        "proposed_fix": clean_line(str(item.get("proposed_fix", ""))),
                         "patch_sha256": "",
                         "patch_files": [],
                         "patch_outputs": {},
@@ -323,19 +352,20 @@ class ReviewEngine:
                         "validation_detail": {
                             "status": "unverified",
                             "reason": "no_patch",
-                            **({"agent_test_runs": agent_test_history} if agent_test_history else {}),
                         },
                     }
 
                     edits = item.get("edits")
                     if not edits and isinstance(item.get("replacement"), str) and (fpath, fline) in role_allowed_lines:
-                        src_lines = source_lines.get(fpath, [])
+                        src_lines = role_source_lines.get(fpath, [])
                         if 0 < fline <= len(src_lines):
                             edits = [{"path": fpath, "old": src_lines[fline - 1], "new": item["replacement"]}]
 
                     if edits:
                         try:
-                            diff_bytes, changed_map, test_id = build_patch(head_snapshot, edits)
+                            if any(isinstance(e, dict) and is_denied_path(str(e.get("path", "")), role_denied) for e in edits):
+                                raise PatchError("Edit targets a denied path")
+                            diff_bytes, changed_map, test_id = build_patch(role_head_snapshot, edits)
                             (round_dir / f"{fid}.patch").write_bytes(diff_bytes)
                             record["patch_sha256"] = sha256_bytes(diff_bytes)
                             record["patch_files"] = sorted(changed_map.keys())
@@ -344,11 +374,12 @@ class ReviewEngine:
                             }
                             record["test_id"] = test_id
                             val = validate_patch_in_sandbox(
-                                head_snapshot,
+                                role_head_snapshot,
                                 changed_map,
                                 self.profiles.images,
                                 enabled=enrollment.sandbox_enabled,
-                                test_profiles=(manifest.test_profiles if manifest else None),
+                                test_profiles=(agent_tp or None),
+                                denied_paths=role_denied,
                             )
                             if agent_test_history:
                                 val["agent_test_runs"] = agent_test_history
@@ -412,7 +443,7 @@ class ReviewEngine:
             ]
             for f in all_findings:
                 summary_lines.append(
-                    f"- **{f['id']}** [{f['severity']}] `{f['path']}:{f['line']}` ({f['validation']}) — {f['evidence']}"
+                    f"- **{f['id']}** [{f['severity']}] `{f['path']}:{f['line']}` ({f['validation']}) — {scrub_markdown(f['evidence'])}"
                 )
             if not all_findings:
                 summary_lines.append("No findings reported in this round.")

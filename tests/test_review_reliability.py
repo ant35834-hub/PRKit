@@ -62,7 +62,7 @@ def test_paid_semantic_epoch_keeps_prefix_evidence_and_latest_pairs():
     def handler(route, role, history):
         assert history[:2] == prefix
         histories.append(history.copy())
-        if history[-1]["content"] == SUMMARY_REQUEST:
+        if SUMMARY_REQUEST in history[-1]["content"]:
             return dict(findings=[], investigated_facts=["fact"], files_inspected=["a.py"],
                         candidate_findings=[], open_questions=[])
         turn = len(histories)
