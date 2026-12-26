@@ -272,6 +272,7 @@ def build_request(
             provider_cfg["quantizations"] = list(STRICT_PRECISION_QUANTIZATIONS)
         or_effort = "high" if effective_effort == "max" and not route.effort else effective_effort
         payload["reasoning"] = {"effort": or_effort, "exclude": True}
+        payload["response_format"] = {"type": "json_object"}
         payload["provider"] = provider_cfg
         headers["Authorization"] = f"Bearer {api_key}"
         return url, payload, headers
@@ -367,7 +368,10 @@ def parse_provider_payload(
                 raise ProviderError(f"Unexpected OpenRouter provider: {result.get('provider')!r}")
         if answer.get("finish_reason") != "stop":
             raise ProviderError(f"Incomplete response: finish_reason={answer.get('finish_reason')!r}")
-        body = str((answer.get("message") or {}).get("content", "")).strip()
+        raw_content = (answer.get("message") or {}).get("content")
+        body = raw_content.strip() if isinstance(raw_content, str) else ""
+        if not body:
+            raise ProviderResponseFormatError("Model returned empty content", code="empty_response")
         usage = result.get("usage") or {}
         pt = int(usage.get("prompt_tokens", 0))
         ct = int(usage.get("completion_tokens", 0))
@@ -485,8 +489,14 @@ class ProviderRouter:
                     probe=probe,
                     effort=effort_override,
                 )
-                raw_resp = self.http_post(url, payload, headers, self.cfg.timeout)
-                return parse_provider_payload(route, raw_resp, time.monotonic() - start)
+                for attempt in range(2):
+                    try:
+                        raw_resp = self.http_post(url, payload, headers, self.cfg.timeout)
+                        return parse_provider_payload(route, raw_resp, time.monotonic() - start)
+                    except ProviderResponseFormatError as exc:
+                        if attempt == 0:
+                            continue
+                        raise exc
 
             except ProviderAuthError:
                 raise

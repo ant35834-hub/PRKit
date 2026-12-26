@@ -212,3 +212,37 @@ def test_prose_wrapped_json_extraction_and_no_cooldown_on_invalid_json(monkeypat
     assert state.get_cooldown("route-a") == 0.0
     assert state.get_cooldown("route-b") > 0.0
 
+
+def test_openrouter_json_mode_and_retry_on_empty_content(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("TEST_KEY_B", "dummy-b")
+    cfg = parse_profiles(_sample_profiles())
+    or_route = cfg.profiles["standard"][1]
+    _, payload, _ = build_request(or_route, cfg, "s-json", [{"role": "user", "content": "hi"}], "k2")
+    assert payload["response_format"] == {"type": "json_object"}
+
+    # content: None raises empty_response, retries the same route once, and succeeds without cooldown.
+    state = StateStore(tmp_path / "empty.sqlite")
+    attempts = {"count": 0}
+
+    def empty_then_ok(url, req_payload, headers, timeout):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return {
+                "model": "deepseek/deepseek-r1",
+                "provider": "ProviderOne",
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": None}}],
+            }
+        return {
+            "model": "deepseek/deepseek-r1",
+            "provider": "ProviderOne",
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": '{"findings": []}'}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        }
+
+    router = ProviderRouter(cfg, state=state, http_post=empty_then_ok)
+    resp = router.invoke("security", "s-retry", [{"role": "user", "content": "x"}], external_approved=True, only_route="route-b")
+    assert attempts["count"] == 2
+    assert resp.parsed == {"findings": []}
+    assert state.get_cooldown("route-b") == 0.0
+
+
