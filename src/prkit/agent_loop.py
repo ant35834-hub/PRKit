@@ -290,13 +290,22 @@ def run_agentic_loop(
                 session.execute_tool_call(tc) if isinstance(tc, dict) else {"ok": False, "error": "Invalid tool call"}
                 for tc in tool_calls
             ]
+            remaining = max_turns - step - 1
+            if remaining > 0:
+                tail = f"\nRemaining tool-call turns: {remaining}. Continue calling tools or return final JSON findings now."
+            else:
+                tail = (
+                    '\nThis is your FINAL turn (0 tool-call turns remaining). '
+                    'Do NOT emit tool_calls or lookups. Return ONLY the final JSON object '
+                    '{"diagnosis": "...", "findings": [...]} based on evidence gathered so far (use [] if none).'
+                )
             messages.append({"role": "assistant", "content": json.dumps(parsed, ensure_ascii=False)})
             messages.append({
                 "role": "user",
                 "content": (
                     "Sandbox tool results:\n"
                     + redact_text(json.dumps(results, ensure_ascii=False))
-                    + "\nContinue calling tools or return final JSON findings now."
+                    + tail
                 ),
             })
             continue
@@ -314,14 +323,48 @@ def run_agentic_loop(
                     results.append(session.execute_tool_call({"tool": "glob", "pattern": q["glob"]}))
                 elif "list_dir" in q:
                     results.append(session.execute_tool_call({"tool": "list_dir", "path": q["list_dir"]}))
+            remaining = max_turns - step - 1
+            if remaining > 0:
+                tail = f"\nRemaining tool-call turns: {remaining}. Continue calling tools or return final JSON findings now."
+            else:
+                tail = (
+                    '\nThis is your FINAL turn (0 tool-call turns remaining). '
+                    'Do NOT emit tool_calls or lookups. Return ONLY the final JSON object '
+                    '{"diagnosis": "...", "findings": [...]} based on evidence gathered so far (use [] if none).'
+                )
             messages.append({"role": "assistant", "content": json.dumps(parsed, ensure_ascii=False)})
             messages.append({
                 "role": "user",
-                "content": "Read-only lookup results:\n" + redact_text(json.dumps(results, ensure_ascii=False)),
+                "content": "Read-only lookup results:\n" + redact_text(json.dumps(results, ensure_ascii=False)) + tail,
             })
             continue
 
         final_resp = resp
         break
+
+    if final_resp is not None and not isinstance(final_resp.parsed.get("findings"), list):
+        messages.append({"role": "assistant", "content": json.dumps(final_resp.parsed, ensure_ascii=False)})
+        messages.append({
+            "role": "user",
+            "content": (
+                'Tool budget exhausted. No more tool_calls or lookups are permitted. '
+                'Return ONLY the final JSON object {"diagnosis": "...", "findings": [...]} '
+                'now based on the evidence already gathered.'
+            ),
+        })
+        attempts += 1
+        synth_resp = router.invoke(
+            role,
+            f"{session_id}-final",
+            messages,
+            external_approved=external_approved,
+            profile_override=profile_override,
+            effort_override=effort_override,
+        )
+        total_pt += synth_resp.prompt_tokens
+        total_ct += synth_resp.completion_tokens
+        if synth_resp.cost_usd is not None:
+            total_cost = (total_cost or 0.0) + synth_resp.cost_usd
+        final_resp = synth_resp
 
     return final_resp, attempts, total_pt, total_ct, total_cost, session.test_history

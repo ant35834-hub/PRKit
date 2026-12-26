@@ -630,3 +630,38 @@ def test_agentic_audit_bounds_inline_chars_and_skips_binary_assets(tmp_path: Pat
     assert len(user_payload) < AGENTIC_DEFAULT_INLINE_CHARS + 10_000
 
 
+def test_agentic_loop_warns_final_turn_and_forces_synthesis(tmp_path: Path):
+    from prkit.agent_loop import AgenticSandboxSession, run_agentic_loop
+
+    profiles = parse_profiles({
+        "effort": "high",
+        "standard": [{"name": "mock", "adapter": "mock", "model": "m1"}],
+    })
+    seen_last_messages: list[str] = []
+
+    def stubborn_mock(route, role, messages):
+        last_user = messages[-1]["content"]
+        seen_last_messages.append(last_user)
+        if "Tool budget exhausted" in last_user:
+            return {"diagnosis": "synthesized", "findings": []}
+        return {"tool_calls": [{"tool": "list_dir", "path": "."}]}
+
+    router = ProviderRouter(profiles, state=StateStore(tmp_path / "loop.sqlite"), mock_handler=stubborn_mock)
+    session = AgenticSandboxSession(snapshot={"a.py": "x = 1\n"}, images={}, test_profiles={})
+    final_resp, attempts, *_ = run_agentic_loop(
+        router=router,
+        role="core",
+        session_id="s-wrap",
+        messages=[{"role": "user", "content": "audit"}],
+        session=session,
+        max_turns=2,
+    )
+    assert final_resp is not None
+    assert final_resp.parsed == {"diagnosis": "synthesized", "findings": []}
+    assert attempts == 4  # t0, t1, t2 (still tool_calls), final forced synthesis
+    assert "Remaining tool-call turns: 1" in seen_last_messages[1]
+    assert "FINAL turn (0 tool-call turns remaining)" in seen_last_messages[2]
+    assert "Tool budget exhausted" in seen_last_messages[3]
+
+
+
