@@ -174,7 +174,7 @@ def test_prose_wrapped_json_extraction_and_no_cooldown_on_invalid_json(monkeypat
         "I'll start by exploring the assigned scope and key files.\n\n"
         "```json\n"
         '{"tool_calls": [\n'
-        '  {"tool": "list_dir", "path": "lumen/gateway/lumen"}\n'
+        '  {"tool": "list_dir", "path": "sample-app/gateway/core"}\n'
         "]}\n"
         "```"
     )
@@ -188,7 +188,7 @@ def test_prose_wrapped_json_extraction_and_no_cooldown_on_invalid_json(monkeypat
         },
         0.2,
     )
-    assert resp.parsed["tool_calls"] == [{"tool": "list_dir", "path": "lumen/gateway/lumen"}]
+    assert resp.parsed["tool_calls"] == [{"tool": "list_dir", "path": "sample-app/gateway/core"}]
 
     # Unparseable model JSON must fail with detail and MUST NOT put the route into cooldown.
     state = StateStore(tmp_path / "fmt.sqlite")

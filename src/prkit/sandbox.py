@@ -22,9 +22,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from prkit.config import TestProfileConfig
+from prkit.config import SAFE_IMAGE_RE, TestProfileConfig
 from prkit.patches import NEW_TEST_RE, is_safe_finding_path
 from prkit.redact import redact_text
+from prkit.roles import is_denied_path
+
+MAX_TAR_BYTES_DEFAULT = 256 * 1024 * 1024
 
 UNPACK_SCRIPT = """set -eu
 tar -xf - -C /work
@@ -38,15 +41,21 @@ def find_docker_binary() -> str | None:
     return shutil.which("docker") or shutil.which("podman")
 
 
-def _pack_tar(files: dict[str, str], *, max_bytes: int | None = None) -> bytes:
+def _pack_tar(
+    files: dict[str, str],
+    *,
+    max_bytes: int | None = MAX_TAR_BYTES_DEFAULT,
+    denied_paths: tuple[str, ...] = (),
+) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
         for rel, content in sorted(files.items()):
-            if not is_safe_finding_path(rel):
+            if not is_safe_finding_path(rel) or is_denied_path(rel, denied_paths):
                 continue
             raw = content.encode("utf-8")
             info = tarfile.TarInfo(rel)
             info.size = len(raw)
+            info.mode = 0o755 if (rel.endswith(".sh") or raw.startswith(b"#!")) else 0o644
             tar.addfile(info, io.BytesIO(raw))
             if max_bytes is not None and buf.tell() > max_bytes:
                 raise ValueError(f"Sandbox input exceeds {max_bytes} byte limit")
@@ -74,12 +83,14 @@ def run_command_in_container(
     tmpfs_work: str = "512m",
     tmpfs_tmp: str = "128m",
     output_max_chars: int = 16_000,
+    denied_paths: tuple[str, ...] = (),
+    max_tar_bytes: int | None = MAX_TAR_BYTES_DEFAULT,
 ) -> dict[str, Any]:
     """Run an approved test command inside a hardened disposable container and capture redacted logs."""
-    if not re.fullmatch(r"[a-z0-9._/-]+@sha256:[a-f0-9]{64}", image_digest):
+    if not SAFE_IMAGE_RE.fullmatch(image_digest):
         raise ValueError("Sandbox image must be pinned by @sha256 digest")
 
-    tar_bytes = _pack_tar(files)
+    tar_bytes = _pack_tar(files, max_bytes=max_tar_bytes, denied_paths=denied_paths)
     container_name = f"prkit-sandbox-{uuid.uuid4().hex[:16]}"
     cmd = [
         container_bin, "run", "--pull=never", "--rm", "-i",
@@ -102,6 +113,18 @@ def run_command_in_container(
         "worker",
         *harness_cmd,
     ]
+    def _force_rm() -> None:
+        try:
+            subprocess.run(
+                [container_bin, "rm", "-f", container_name],
+                capture_output=True,
+                timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    completed = False
     try:
         proc = subprocess.run(
             cmd,
@@ -111,6 +134,7 @@ def run_command_in_container(
             stderr=subprocess.PIPE,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        completed = True
         return {
             "harness": " ".join(harness_cmd),
             "exit_code": proc.returncode,
@@ -119,12 +143,8 @@ def run_command_in_container(
             "isolation_tier": "container",
         }
     except subprocess.TimeoutExpired as exc:
-        subprocess.run(
-            [container_bin, "rm", "-f", container_name],
-            capture_output=True,
-            timeout=15,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        completed = True
+        _force_rm()
         return {
             "harness": " ".join(harness_cmd),
             "exit_code": -1,
@@ -133,6 +153,9 @@ def run_command_in_container(
             "stderr": _format_output(exc.stderr or b"", max_chars=output_max_chars),
             "isolation_tier": "container",
         }
+    finally:
+        if not completed:
+            _force_rm()
 
 
 def run_harness_in_docker(
@@ -142,11 +165,12 @@ def run_harness_in_docker(
     image_digest: str,
     *,
     timeout_s: int = 300,
+    denied_paths: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Run an approved unittest or node:test harness in an isolated disposable container."""
     is_python = test_path.endswith(".py")
     runtime = "python" if is_python else "node"
-    if not re.fullmatch(rf"[a-z0-9._/-]*{runtime}@sha256:[a-f0-9]{{64}}", image_digest):
+    if not SAFE_IMAGE_RE.fullmatch(image_digest):
         raise ValueError(f"Sandbox image for {runtime} must be pinned by @sha256 digest")
 
     if is_python:
@@ -164,6 +188,7 @@ def run_harness_in_docker(
         harness_cmd,
         image_digest,
         timeout_s=timeout_s,
+        denied_paths=denied_paths,
     )
 
 
@@ -172,6 +197,7 @@ def run_test_profile(
     profile: TestProfileConfig,
     *,
     container_bin: str | None = None,
+    denied_paths: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Execute a trusted project-defined TestProfileConfig in a pinned container."""
     runtime_bin = container_bin or find_docker_binary()
@@ -187,6 +213,7 @@ def run_test_profile(
             pids_limit=profile.pids_limit,
             tmpfs_work=profile.tmpfs_work,
             tmpfs_tmp=profile.tmpfs_tmp,
+            denied_paths=denied_paths,
         )
     return {
         "harness": " ".join(profile.command),
@@ -205,10 +232,11 @@ def validate_patch_in_sandbox(
     enabled: bool = False,
     docker_bin: str | None = None,
     test_profiles: dict[str, TestProfileConfig] | None = None,
+    denied_paths: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Validate changed files + regression test in an isolated sandbox if enabled.
 
-    Copies full repository context so cross-directory imports and project manifests work.
+    Copies full repository context (minus denied_paths) so cross-directory imports work.
     Returns structured status + captured redacted stdout/stderr + isolation_tier.
     """
     if not enabled:
@@ -222,10 +250,13 @@ def validate_patch_in_sandbox(
     if not docker:
         return {"status": "unverified", "reason": "docker_unavailable", "isolation_tier": "none"}
 
-    # Full repository context for both before (original code + new test) and after (fixed code + new test)
-    base_snapshot = {p: v for p, v in source.items() if is_safe_finding_path(p)}
-    before_files = {**base_snapshot, **{p: changed[p] for p in tests if p in changed}}
-    after_files = {**base_snapshot, **changed}
+    # Full repository context (excluding denied_paths) for before and after checks
+    base_snapshot = {
+        p: v for p, v in source.items()
+        if is_safe_finding_path(p) and not is_denied_path(p, denied_paths)
+    }
+    before_files = {**base_snapshot, **{p: changed[p] for p in tests if p in changed and not is_denied_path(p, denied_paths)}}
+    after_files = {**base_snapshot, **{p: v for p, v in changed.items() if not is_denied_path(p, denied_paths)}}
 
     results: dict[str, Any] = {}
     all_confirmed = True
@@ -247,8 +278,8 @@ def validate_patch_in_sandbox(
             image = images.get(runtime, "")
             try:
                 if docker and image:
-                    before_res = run_harness_in_docker(docker, before_files, test_path, image)
-                    after_res = run_harness_in_docker(docker, after_files, test_path, image)
+                    before_res = run_harness_in_docker(docker, before_files, test_path, image, denied_paths=denied_paths)
+                    after_res = run_harness_in_docker(docker, after_files, test_path, image, denied_paths=denied_paths)
                     isolation_tier = "container"
                 else:
                     return {
@@ -263,9 +294,26 @@ def validate_patch_in_sandbox(
                     "isolation_tier": "none",
                 }
 
-            if any(r["exit_code"] in (-1, 125, 126, 127) for r in (before_res, after_res)):
+            if any(r["exit_code"] in (125, 126) for r in (before_res, after_res)):
                 return {"status": "unverified", "reason": "container_or_harness_unavailable",
                         "isolation_tier": "none"}
+            if any(r.get("timeout") for r in (before_res, after_res)):
+                return {
+                    "status": "unconfirmed",
+                    "reason": "test_timeout",
+                    "isolation_tier": isolation_tier,
+                    "results": {
+                        test_path: {
+                            "harness": after_res["harness"],
+                            "before_exit": before_res["exit_code"],
+                            "after_exit": after_res["exit_code"],
+                            "before_stderr": before_res.get("stderr", ""),
+                            "after_stdout": after_res.get("stdout", ""),
+                            "after_stderr": after_res.get("stderr", ""),
+                            "isolation_tier": isolation_tier,
+                        }
+                    },
+                }
             results[test_path] = {
                 "harness": after_res["harness"],
                 "before_exit": before_res["exit_code"],
@@ -277,12 +325,15 @@ def validate_patch_in_sandbox(
             }
             if not (before_res["exit_code"] != 0 and after_res["exit_code"] == 0):
                 all_confirmed = False
-    elif test_profiles:
-        # Run configured project test profiles when patch has no standalone new test file
+    if test_profiles:
+        # Run configured project test profiles (filtered by caller to agent's profiles when applicable).
         for tp_id, tp in test_profiles.items():
-            after_res = run_test_profile(after_files, tp, container_bin=docker)
+            after_res = run_test_profile(after_files, tp, container_bin=docker, denied_paths=denied_paths)
             if after_res.get("status") == "unverified":
-                return after_res
+                if not tests:
+                    return after_res
+                results[tp_id] = after_res
+                continue
             isolation_tier = after_res.get("isolation_tier", isolation_tier)
             results[tp_id] = {
                 "harness": after_res.get("harness", ""),

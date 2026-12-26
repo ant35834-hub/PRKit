@@ -12,7 +12,8 @@ When a coding agent opens a pull request, asking the same session to grade its o
 
 - **Works with your existing CI** — GitHub Actions, local tests, or no CI at all. Review-only setup never edits `.github/workflows`.
 - **Single-laptop friendly** — Pure Python standard library core, SQLite local state, outbound GitHub API polling (no open ports), zero Docker or secondary machines required.
-- **Bring your own models** — OpenAI, OpenRouter (with explicit provider allowlists), Anthropic, OpenCode Go, or a local OpenAI-compatible endpoint.
+- **Bring your own models** — OpenAI, OpenRouter (with explicit provider allowlists), Anthropic, Gemini, OpenCode Go, OpenAI-compatible HTTPS/loopback endpoints, or a local loopback/private endpoint.
+- **Read-only codebase audits & custom agents** — Configure specialist `[agents.*]` with roles, goals, instructions, guides, writable path scopes, hard-denied folders (`denied_paths`), and daily UTC audit scheduling (`prkit audit run` / `prkit audit schedule`).
 - **Safe patch handoff** — Patches are verified by SHA-256 digest and dry-run in an isolated Git index before touching your working tree. PRKit never auto-commits, pushes, approves, or merges.
 
 ---
@@ -107,10 +108,12 @@ Ready PR -> [Existing CI runs in parallel]
 
 | Module | Status | Requirements | Description |
 |---|---|---|---|
-| **Review (Core)** | **Available** | Python 3.11+, Git, GitHub token/App, model API key (or `local`/`mock`) | Automatic single-round review, parallel specialists, fallback routing, safe patch handoff, decision audit trail, verification |
-| **Sandbox (`[sandbox]`)** | **Optional** | Local Docker + pinned `@sha256:` `python`/`node` images | Isolated `--network=none` container execution of stdlib `unittest` and `node:test` regression tests. Unsupported runtimes stay visibly `unverified`. |
+| **Review (Core)** | **Available** | Python 3.11+, Git, GitHub token/App, model API key (or `local`/`mock`) | Automatic PR review (single-round default, configurable `max_auto_rounds`), parallel specialists, fallback routing, safe patch handoff, decision audit trail, verification |
+| **Codebase Audits** | **Available** | Python 3.11+, Git, model API key (or `local`/`mock`) | Pinned Git-snapshot multi-agent codebase audits, Markdown reports, per-finding patch approval, OS schedule generation |
+| **Agentic Sandbox** | **Optional (default on)** | Docker or Podman + pinned `@sha256:` image | Separate `agent_sandbox_enabled` toggle for ephemeral container test runs inside `agentic_sandbox` agents (never runs on host) |
+| **Patch Sandbox (`[sandbox]`)** | **Optional (default off)** | Local Docker/Podman + pinned `@sha256:` image | Separate `sandbox_enabled` toggle for post-patch `--network=none` container validation (`unittest`, `node:test`, or `[[test_profiles]]`). Unsupported runtimes stay visibly `unverified`. |
 | **Runners (`[runners]`)** | **Optional** | Self-hosted GitHub Actions runners (Windows/Linux/WSL) | Host capability & network diagnostics, reversible host registration plans, `[[suite]]` manifest validation, hardened workflow generation. Works with zero model credentials. |
-| **Signed Webhooks** | **Available (library)** | Operator-hosted TLS ingress | HMAC-SHA256 signature verification and SQLite delivery-ID replay protection feeding the same reconciliation engine. |
+| **Signed Webhooks** | **Available (library)** | Operator-hosted TLS ingress | HMAC-SHA256 signature verification, repo-ID matching, and SQLite delivery-ID replay protection feeding the same reconciliation engine. |
 
 ### Honest Limitations
 

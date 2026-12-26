@@ -19,6 +19,7 @@ import os
 import re
 import stat
 import sys
+import uuid
 from pathlib import Path
 
 from prkit.errors import ConfigError
@@ -48,9 +49,36 @@ class _DATA_BLOB(ctypes.Structure):
     ]
 
 
-def _win_dpapi_protect(plaintext: bytes) -> bytes:
+def _win_dpapi_funcs():
     crypt32 = ctypes.windll.crypt32  # type: ignore[attr-defined]
     kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    crypt32.CryptProtectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.wintypes.LPCWSTR,
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    crypt32.CryptProtectData.restype = ctypes.wintypes.BOOL
+    crypt32.CryptUnprotectData.argtypes = [
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.c_void_p,
+        ctypes.POINTER(_DATA_BLOB),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.wintypes.DWORD,
+        ctypes.POINTER(_DATA_BLOB),
+    ]
+    crypt32.CryptUnprotectData.restype = ctypes.wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    return crypt32, kernel32
+
+
+def _win_dpapi_protect(plaintext: bytes) -> bytes:
+    crypt32, kernel32 = _win_dpapi_funcs()
     in_buf = ctypes.create_string_buffer(plaintext, len(plaintext))
     in_blob = _DATA_BLOB(len(plaintext), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_char)))
     out_blob = _DATA_BLOB()
@@ -72,8 +100,7 @@ def _win_dpapi_protect(plaintext: bytes) -> bytes:
 
 
 def _win_dpapi_unprotect(ciphertext: bytes) -> bytes:
-    crypt32 = ctypes.windll.crypt32  # type: ignore[attr-defined]
-    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    crypt32, kernel32 = _win_dpapi_funcs()
     in_buf = ctypes.create_string_buffer(ciphertext, len(ciphertext))
     in_blob = _DATA_BLOB(len(ciphertext), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_char)))
     out_blob = _DATA_BLOB()
@@ -99,10 +126,14 @@ class SecretStore:
     def __init__(self, data_dir: Path | None = None) -> None:
         self.root = (data_dir or default_data_dir()) / "secrets"
 
-    def _validate_name(self, name: str) -> str:
+    def validate_name(self, name: str) -> str:
+        """Public secret name validator (call before interactive prompts)."""
         if not SECRET_NAME_RE.fullmatch(name):
             raise ConfigError(f"Invalid secret name: {name!r}")
         return name
+
+    def _validate_name(self, name: str) -> str:
+        return self.validate_name(name)
 
     def _path(self, name: str) -> Path:
         self._validate_name(name)
@@ -136,14 +167,18 @@ class SecretStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         if sys.platform == "win32":
             encoded = self._dpapi_encrypt(value.strip())
-            path.write_text(encoded, encoding="utf-8")
+            tmp_path = path.parent / f".{name}.{uuid.uuid4().hex[:8]}.tmp"
+            tmp_path.write_text(encoded, encoding="utf-8")
+            os.replace(tmp_path, path)
         else:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            tmp_path = path.parent / f".{name}.{uuid.uuid4().hex[:8]}.tmp"
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
                 os.write(fd, value.strip().encode("utf-8"))
             finally:
                 os.close(fd)
-            os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+            os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR)
+            os.replace(tmp_path, path)
         return path
 
     def get(self, name: str) -> str:

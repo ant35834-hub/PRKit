@@ -367,7 +367,7 @@ def test_span_redaction_no_false_positives_and_decoupled_paths():
     from prkit.redact import clean_line, contains_pem_private_key, is_private_path
 
     # Real source code files like credentials.rs are NOT private secret files
-    assert not is_private_path("lumen/app/src-tauri/src/commands/credentials.rs")
+    assert not is_private_path("sample-app/desktop/src-tauri/src/commands/credentials.rs")
     assert is_private_path("config/credentials.json")
     assert is_private_path(".aws/credentials")
     assert is_private_path(".ssh/id_rsa")

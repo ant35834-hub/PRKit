@@ -14,9 +14,16 @@ All `prkit` commands emit deterministic JSON (or Markdown when `--format markdow
 
 ## Core Commands
 
-- `prkit setup [--demo-profile]` — Initialize `PRKIT_HOME` (`profiles.toml`, `registry.toml`, `prkit.sqlite`).
-- `prkit init [--dry-run] [--review] [--sandbox] [--runners] [--all] [--agents-block]` — Create or preview `.prkit/project.toml`.
-- `prkit doctor [--host]` — Validate installation, config, and optional host/network diagnostics with **zero paid calls**.
+- `prkit setup [--demo-profile] [--wizard] [--provider ADAPTER --model MODEL --api-key-ref REF --effort EFFORT] [--force]` — Initialize or update `PRKIT_HOME` (`profiles.toml`, `registry.toml`, `prkit.sqlite`). Running `--wizard` on a TTY prompts interactively.
+- `prkit init [--dry-run] [--review] [--audit] [--sandbox] [--runners] [--all] [--agents-block]` — Create or preview `.prkit/project.toml`.
+- `prkit doctor [--host]` — Validate installation, config, and optional host/network diagnostics with **zero paid calls** (returns exit code `4` on invalid config or missing `git`).
+- `prkit secret list|set|delete` — Manage OS-protected secrets (Win32 DPAPI / POSIX `0600`).
+- `prkit repo list|enroll|disable|remove` — Manage `registry.toml` atomically (`--max-auto-rounds`, `--denied-paths`, `--no-agent-sandbox`, `--sandbox`, auto-detects GitHub default branch when `--base` is omitted).
+- `prkit provider list|add|remove|set-role|set-image|set-defaults|test` — Manage `profiles.toml` routes, roles, pinned images, and defaults without hand-editing TOML.
+- `prkit agent list|validate|add|remove` — Manage `.prkit/project.toml` `[agents.*]` (`validate` returns exit code `4` on missing guides).
+- `prkit audit config|run|list|report|show|accept|modify|reject|resolve|schedule` — Configure and run pinned Git-snapshot codebase audits (`--no-agent-sandbox`, `--denied-paths`, `--allow-base-branch`, `--no-approve-external` on `schedule`).
+- `prkit artifact purge [--days N] [--dry-run] [--purge-db]` — Clean old artifact directories (and optionally matching audit DB rows).
+- `prkit service run-once [--dry-run]` / `prkit service run [--interval S] [--max-cycles N]` / `prkit service schedule [--interval-minutes N]` — Poll enrolled repos via outbound GitHub API.
 - `prkit status --pr N [--repo OWNER/REPO] --json` — Report rounds, reviewed SHAs, unreviewed head drift, open findings, and token/cost totals.
 - `prkit review start --pr N` — Idempotently claim and run the `initial` round.
 - `prkit review resume --pr N [--request ID]` — Resume only incomplete/missing roles in a failed round.

@@ -73,12 +73,15 @@ def default_transport(
             ):
                 clean_headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
                 req2 = urllib.request.Request(location, headers=clean_headers, method="GET")
-                with opener.open(req2, timeout=timeout) as resp2:
-                    return HttpResponse(
-                        status=resp2.status,
-                        body=resp2.read(),
-                        headers={k.lower(): v for k, v in resp2.headers.items()},
-                    )
+                try:
+                    with opener.open(req2, timeout=timeout) as resp2:
+                        return HttpResponse(
+                            status=resp2.status,
+                            body=resp2.read(),
+                            headers={k.lower(): v for k, v in resp2.headers.items()},
+                        )
+                except urllib.error.HTTPError as exc2:
+                    raise GitHubError(f"GitHub redirect HTTP {exc2.code} for {parsed.netloc}") from exc2
         detail = ""
         try:
             err_body = exc.read(1024).decode("utf-8", "ignore")
@@ -127,10 +130,13 @@ def create_app_jwt(app_id: int, pem_private_key: str, *, now: int | None = None)
     )
     signing_input = f"{header}.{payload}".encode("ascii")
     openssl_bin = _find_openssl()
-    with tempfile.NamedTemporaryFile("wb", suffix=".pem", delete=False) as tf:
-        tf.write(pem_private_key.encode("utf-8"))
-        pem_path = Path(tf.name)
+    fd, raw_pem_path = tempfile.mkstemp(suffix=".pem")
+    pem_path = Path(raw_pem_path)
     try:
+        if sys.platform != "win32":
+            os.chmod(pem_path, 0o600)
+        with os.fdopen(fd, "wb") as tf:
+            tf.write(pem_private_key.encode("utf-8"))
         proc = subprocess.run(
             [openssl_bin, "dgst", "-sha256", "-sign", str(pem_path)],
             input=signing_input,
@@ -167,21 +173,45 @@ def mint_installation_token(
     return token
 
 
+IGNORED_SNAPSHOT_DIRS = frozenset({
+    ".git", "node_modules", "target", "dist", "build", ".venv", "venv",
+    "__pycache__", ".pytest_cache", ".mypy_cache", "playwright-report", "test-results",
+})
+
+BINARY_ASSET_EXTS = frozenset({
+    ".icns", ".ico", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".pdf", ".zip", ".tar", ".gz", ".xls", ".xlsx",
+    ".exe", ".dll", ".so", ".dylib",
+})
+
+
 def extract_tarball_snapshot(
     tarball_bytes: bytes,
     *,
     max_file_bytes: int | None = None,
     max_total_bytes: int | None = None,
 ) -> dict[str, str]:
-    """Safely extract text files from a GitHub tarball archive, skipping private/binary files."""
+    """Safely extract text files from a GitHub tarball archive, skipping private/binary/generated files."""
     source: dict[str, str] = {}
     total = 0
-    with tarfile.open(fileobj=io.BytesIO(tarball_bytes), mode="r:gz") as archive:
+    try:
+        archive_ctx = tarfile.open(fileobj=io.BytesIO(tarball_bytes), mode="r:gz")
+    except (tarfile.TarError, OSError) as exc:
+        raise GitHubError(f"Invalid snapshot tarball: {type(exc).__name__}") from exc
+    with archive_ctx as archive:
         for member in archive:
             if not member.isfile() or member.issym() or member.islnk():
                 continue
             rel = member.name.partition("/")[2]
-            if not rel or is_private_path(rel):
+            if not rel:
+                continue
+            parts = rel.split("/")
+            if any(part in IGNORED_SNAPSHOT_DIRS for part in parts[:-1]):
+                continue
+            if Path(rel).suffix.lower() in BINARY_ASSET_EXTS:
+                continue
+            if is_private_path(rel, exclude_lockfiles=True):
                 continue
             if max_file_bytes is not None and member.size > max_file_bytes:
                 continue
@@ -259,7 +289,10 @@ class GitHubClient:
                     return 304, None, resp.headers
                 parsed = json.loads(resp.body.decode("utf-8")) if resp.body else None
                 return resp.status, parsed, resp.headers
-            except GitHubError:
+            except GitHubError as exc:
+                # Never retry permanent client/auth/not-found errors.
+                if re.search(r"\bHTTP (?:400|401|403|404|422)\b", str(exc)):
+                    raise
                 if attempt + 1 >= attempts:
                     raise
                 time.sleep(min(2 * (attempt + 1), 6))

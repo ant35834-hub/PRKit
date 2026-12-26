@@ -16,16 +16,28 @@ from pathlib import Path
 from typing import Any
 
 from prkit import SCHEMA_VERSION, __version__
+from dataclasses import replace
 from prkit.audit import AuditEngine, plan_audit_schedule
 from prkit.benchmark import format_benchmark_markdown, run_benchmark
 from prkit.config import (
+    AgentConfig,
+    AuditConfig,
+    ProfilesConfig,
+    ProjectManifest,
     RepoEnrollment,
+    RouteConfig,
     find_enrollment,
     load_profiles,
     load_project_manifest,
     load_registry,
+    parse_profiles,
+    parse_project_manifest,
+    parse_registry,
     render_default_profiles_toml,
+    render_profiles_toml,
+    render_project_manifest_from_obj,
     render_project_manifest_toml,
+    render_registry_toml,
 )
 from prkit.demo import run_demo
 from prkit.engine import ReviewEngine
@@ -40,7 +52,7 @@ from prkit.errors import (
     PolicyError,
 )
 from prkit.github import GitHubClient, mint_installation_token
-from prkit.poller import CoordinatorService
+from prkit.poller import CoordinatorService, plan_service_schedule
 from prkit.providers import ProviderRouter
 from prkit.runners import diagnose_network, discover_host, generate_ci_workflow, plan_host_registration, validate_suites
 from prkit.sandbox import find_docker_binary
@@ -172,53 +184,89 @@ def _detect_env_provider() -> tuple[str, str, str, str]:
     return "openai", "gpt-5.4", "env:OPENAI_API_KEY", ""
 
 
+def _write_atomic(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
+    tmp_path.write_text(content, encoding="utf-8", newline="\n")
+    os.replace(tmp_path, path)
+
+
 def _write_registry_atomic(data_dir: Path, content: str) -> None:
     """Validate registry TOML before atomically replacing registry.toml."""
     import tomllib
-    from prkit.config import parse_registry
     parse_registry(tomllib.loads(content))
-    reg_path = data_dir / "registry.toml"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    tmp_path = data_dir / f".registry.{uuid.uuid4().hex[:8]}.tmp"
-    tmp_path.write_text(content, encoding="utf-8", newline="\n")
-    os.replace(tmp_path, reg_path)
+    _write_atomic(data_dir / "registry.toml", content)
+
+
+def _write_profiles_atomic(data_dir: Path, cfg: ProfilesConfig) -> Path:
+    """Serialize and validate ProfilesConfig before atomically replacing profiles.toml."""
+    import tomllib
+    content = render_profiles_toml(cfg)
+    parse_profiles(tomllib.loads(content))
+    path = data_dir / "profiles.toml"
+    _write_atomic(path, content)
+    return path
+
+
+def _write_manifest_atomic(repo_dir: Path, manifest: ProjectManifest) -> Path:
+    """Serialize and validate ProjectManifest before atomically replacing .prkit/project.toml."""
+    import tomllib
+    content = render_project_manifest_from_obj(manifest)
+    parse_project_manifest(tomllib.loads(content), require_e2e_when_suites=False)
+    path = repo_dir / ".prkit" / "project.toml"
+    _write_atomic(path, content)
+    return path
+
+
+def _split_csv(raw: str) -> tuple[str, ...]:
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
 def _render_registry_toml(entries: list[RepoEnrollment]) -> str:
-    lines = [f"schema = {SCHEMA_VERSION}"]
-    for e in entries:
-        bases = ", ".join(f'"{b}"' for b in e.allowed_bases)
-        lines.extend([
-            "",
-            "[[repos]]",
-            f'host = "{e.host}"',
-            f"installation_id = {e.installation_id}",
-            f"repo_id = {e.repo_id}",
-            f'full_name = "{e.full_name}"',
-            f"enabled = {str(e.enabled).lower()}",
-            f"allowed_bases = [{bases}]",
-            f"external_processing_approved = {str(e.external_processing_approved).lower()}",
-            f"allow_forks = {str(e.allow_forks).lower()}",
-            f"publish_github_summary = {str(e.publish_github_summary).lower()}",
-            f"sandbox_enabled = {str(e.sandbox_enabled).lower()}",
-            f"max_usd_per_pr = {float(e.max_usd_per_pr)}",
-            f"max_tokens_per_pr = {int(e.max_tokens_per_pr)}",
-            f"enrolled_at = {int(e.enrolled_at)}",
-        ])
-        if e.app_id:
-            lines.append(f"app_id = {int(e.app_id)}")
-        if e.app_key_ref:
-            lines.append(f'app_key_ref = "{e.app_key_ref}"')
-        if e.token_ref:
-            lines.append(f'token_ref = "{e.token_ref}"')
-        if e.ci_workflow:
-            lines.append(f'ci_workflow = "{e.ci_workflow}"')
-        if e.required_jobs:
-            jobs = ", ".join(f'"{j}"' for j in e.required_jobs)
-            lines.append(f"required_jobs = [{jobs}]")
-        if e.allow_ambient_env_github_token:
-            lines.append("allow_ambient_env_github_token = true")
-    return "\n".join(lines) + "\n"
+    return render_registry_toml(entries)
+
+
+def _run_interactive_setup(data_dir: Path, existing: ProfilesConfig | None) -> ProfilesConfig:
+    """Prompt interactively for provider, model, secret ref, and effort (TTY only)."""
+    detected_adapter, detected_model, detected_ref, detected_env = _detect_env_provider()
+    print("PRKit interactive setup (press Enter to accept defaults).", file=sys.stderr)
+    if detected_env:
+        print(f"Detected environment key: {detected_env}", file=sys.stderr)
+    adapter = (input(f"Provider adapter [{detected_adapter}]: ").strip() or detected_adapter).lower()
+    model = input(f"Model [{detected_model}]: ").strip() or detected_model
+    key_ref = input(f"API key reference (env:VAR / store:NAME / file:PATH) [{detected_ref}]: ").strip() or detected_ref
+    effort = (input(f"Default effort (low/medium/high/max) [{existing.effort if existing else 'high'}]: ").strip() or (existing.effort if existing else "high")).lower()
+    route_name = input(f"Route name [primary-{adapter}]: ").strip() or f"primary-{adapter}"
+    profile_name = input("Profile name [standard]: ").strip() or "standard"
+    route = RouteConfig(
+        name=route_name,
+        adapter=adapter,
+        model=model,
+        api_key_ref="" if adapter in ("mock", "local") and key_ref == "env:OPENAI_API_KEY" else key_ref,
+        thinking=(adapter == "opencode_go"),
+    )
+    if existing is None:
+        return parse_profiles({
+            "effort": effort,
+            "workers": 4,
+            "timeout": 420,
+            "cooldown": 300,
+            "max_tokens": 16384,
+            "default_profile": profile_name,
+            "roles": {"security": profile_name, "integration": profile_name, "recovery": profile_name},
+            profile_name: [{
+                "name": route.name,
+                "adapter": route.adapter,
+                "model": route.model,
+                "api_key_ref": route.api_key_ref,
+                "thinking": route.thinking,
+            }],
+        })
+    updated_profiles = dict(existing.profiles)
+    routes = [r for r in updated_profiles.get(profile_name, ()) if r.name != route.name]
+    routes.insert(0, route)
+    updated_profiles[profile_name] = tuple(routes)
+    return replace(existing, effort=effort, profiles=updated_profiles)
 
 
 def _cmd_setup(args: argparse.Namespace, data_dir: Path) -> dict[str, Any]:
@@ -227,44 +275,77 @@ def _cmd_setup(args: argparse.Namespace, data_dir: Path) -> dict[str, Any]:
     registry_path = data_dir / "registry.toml"
     created: list[str] = []
     detected_env = ""
+    interactive_used = False
 
-    if not profiles_path.exists() or getattr(args, "wizard", False) or getattr(args, "provider", ""):
+    has_explicit_provider = bool(getattr(args, "provider", ""))
+    wants_wizard = bool(getattr(args, "wizard", False))
+    wants_force = bool(getattr(args, "force", False))
+    should_write_profiles = not profiles_path.exists() or wants_wizard or has_explicit_provider
+
+    if should_write_profiles:
+        existing_cfg: ProfilesConfig | None = None
+        if profiles_path.exists():
+            try:
+                existing_cfg = load_profiles(data_dir)
+            except PRKitError:
+                existing_cfg = None
         if args.demo_profile:
             content = render_default_profiles_toml(include_mock=True)
-        elif getattr(args, "provider", "") or getattr(args, "wizard", False):
+            _write_atomic(profiles_path, content)
+        elif wants_wizard and not has_explicit_provider and sys.stdin.isatty():
+            interactive_used = True
+            new_cfg = _run_interactive_setup(data_dir, existing_cfg)
+            _write_profiles_atomic(data_dir, new_cfg)
+        elif has_explicit_provider or wants_wizard:
             adapter, model, key_ref, detected_env = _detect_env_provider()
-            if getattr(args, "provider", ""):
+            if has_explicit_provider:
                 adapter = args.provider
             if getattr(args, "model", ""):
                 model = args.model
             if getattr(args, "api_key_ref", ""):
                 key_ref = args.api_key_ref
-            effort = getattr(args, "effort", "") or "high"
-            content = (
-                f'effort = "{effort}"\n'
-                "workers = 4\n"
-                "timeout = 420\n"
-                "cooldown = 300\n"
-                "max_tokens = 16384\n"
-                "strict_precision = false\n\n"
-                "[[standard]]\n"
-                f'name = "primary-{adapter}"\n'
-                f'adapter = "{adapter}"\n'
-                f'model = "{model}"\n'
-                f'api_key_ref = "{key_ref}"\n'
-            )
-            if adapter == "opencode_go":
-                content += "thinking = true\n"
+            effort = getattr(args, "effort", "") or (existing_cfg.effort if existing_cfg else "high")
+            if existing_cfg is not None and not wants_force:
+                # Preserve existing roles, images, and additional profiles/routes.
+                route = RouteConfig(
+                    name=f"primary-{adapter}",
+                    adapter=adapter,
+                    model=model,
+                    api_key_ref=key_ref,
+                    thinking=(adapter == "opencode_go"),
+                )
+                updated_profiles = dict(existing_cfg.profiles)
+                std = [r for r in updated_profiles.get("standard", ()) if r.name != route.name]
+                std.insert(0, route)
+                updated_profiles["standard"] = tuple(std)
+                _write_profiles_atomic(data_dir, replace(existing_cfg, effort=effort, profiles=updated_profiles))
+            else:
+                content = (
+                    f'effort = "{effort}"\n'
+                    "workers = 4\n"
+                    "timeout = 420\n"
+                    "cooldown = 300\n"
+                    "max_tokens = 16384\n"
+                    "strict_precision = false\n\n"
+                    "[[standard]]\n"
+                    f'name = "primary-{adapter}"\n'
+                    f'adapter = "{adapter}"\n'
+                    f'model = "{model}"\n'
+                    f'api_key_ref = "{key_ref}"\n'
+                )
+                if adapter == "opencode_go":
+                    content += "thinking = true\n"
+                _write_atomic(profiles_path, content)
         else:
             content = render_default_profiles_toml(include_mock=False)
-        profiles_path.write_text(content, encoding="utf-8", newline="\n")
+            _write_atomic(profiles_path, content)
         created.append(str(profiles_path))
 
     if not registry_path.exists():
-        registry_path.write_text(
+        _write_atomic(
+            registry_path,
             f"schema = {SCHEMA_VERSION}\n\n"
             "# Add enrolled repositories explicitly via `prkit repo enroll`; unknown repos default to disabled.\n",
-            encoding="utf-8",
         )
         created.append(str(registry_path))
 
@@ -273,10 +354,12 @@ def _cmd_setup(args: argparse.Namespace, data_dir: Path) -> dict[str, Any]:
         "schema": SCHEMA_VERSION,
         "data_dir": str(data_dir),
         "created": created,
+        "interactive": interactive_used,
         "detected_env_key": detected_env,
         "container_runtime": find_docker_binary() or "",
         "next_steps": [
-            f"Review {profiles_path} (or store keys safely via `prkit secret set <name>`).",
+            f"Review {profiles_path} (or manage routes via `prkit provider add` / keys via `prkit secret set <name>`).",
+            "Configure agents via `prkit agent add` and denied folders via `prkit audit config --denied-paths ...`.",
             "Initialize a repo with `prkit init --audit`, then run `prkit doctor`.",
             "Run a read-only audit with `prkit audit run --approve-external` or enroll for PRs with `prkit repo enroll`.",
         ],
@@ -451,11 +534,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_setup = sub.add_parser("setup", help="Initialize per-user PRKit configuration and SQLite state")
     p_setup.add_argument("--demo-profile", action="store_true", help="Write a mock demo profile")
-    p_setup.add_argument("--wizard", action="store_true", help="Auto-detect available provider env keys and configure profiles.toml")
+    p_setup.add_argument("--wizard", action="store_true", help="Interactive setup on TTY, or auto-detect env keys non-interactively")
     p_setup.add_argument("--provider", default="", help="Provider adapter (openai, openrouter, anthropic, gemini, opencode_go, openai_compatible, local)")
     p_setup.add_argument("--model", default="", help="Model identifier")
     p_setup.add_argument("--api-key-ref", default="", help="Secret ref (env:VAR, store:NAME, file:PATH)")
-    p_setup.add_argument("--effort", default="high", help="Default effort (low, medium, high, max)")
+    p_setup.add_argument("--effort", default="", help="Default effort (low, medium, high, max)")
+    p_setup.add_argument("--force", action="store_true", help="Replace existing profiles.toml instead of merging")
 
     p_init = sub.add_parser("init", help="Initialize .prkit/project.toml in the current repository")
     p_init.add_argument("--dry-run", action="store_true", help="Preview diffs without writing files")
@@ -509,6 +593,8 @@ def build_parser() -> argparse.ArgumentParser:
     a_run.add_argument("--out", default="", help="Override Markdown report output path")
     a_run.add_argument("--approve-external", action="store_true", help="Explicitly approve sending redacted excerpts to external models")
     a_run.add_argument("--sandbox", action="store_true", help="Validate proposed patches/tests in isolated Docker sandbox")
+    a_run.add_argument("--no-agent-sandbox", action="store_true", help="Disable container command execution inside agentic_sandbox agents")
+    a_run.add_argument("--denied-paths", default="", help="Comma-separated folder/glob patterns models may never access")
 
     a_list = asub.add_parser("list", help="List past audit runs or findings for a specific/latest audit")
     a_list.add_argument("--audit", default="", help="Audit ID (omit to list recent runs; pass 'latest' for latest findings)")
@@ -535,10 +621,61 @@ def build_parser() -> argparse.ArgumentParser:
     a_sched.add_argument("--time", default="", help="Daily UTC time in HH:MM format (defaults to [audit].schedule_utc or 02:00)")
     a_sched.add_argument("--task-name", default="PRKit-Daily-Codebase-Audit")
     a_sched.add_argument("--sandbox", action="store_true")
+    a_sched.add_argument("--no-approve-external", action="store_true", help="Omit --approve-external (for local/mock audits)")
 
-    p_prov = sub.add_parser("provider", help="Inspect configured model routes or run an explicit synthetic probe")
+    a_cfg = asub.add_parser("config", help="Configure [audit], denied_paths, and agent sandbox policy in .prkit/project.toml")
+    a_cfg.add_argument("--schedule-utc", default="")
+    a_cfg.add_argument("--report-dir", default="")
+    a_cfg.add_argument("--report-filename-format", default="")
+    a_cfg.add_argument("--agents", default="", help="Comma-separated audit agent names")
+    a_cfg.add_argument("--max-usd", type=float, default=None)
+    a_cfg.add_argument("--max-tokens", type=int, default=None)
+    a_cfg.add_argument("--max-files-per-agent", type=int, default=None)
+    a_cfg.add_argument("--max-chars-per-agent", type=int, default=None)
+    a_cfg.add_argument("--lookup-rounds", type=int, default=None)
+    a_cfg.add_argument("--guide-max-chars", type=int, default=None)
+    a_cfg.add_argument("--denied-paths", default=None, help="Comma-separated repo-wide hard-deny folders/globs (empty string clears)")
+    a_cfg.add_argument("--agent-sandbox", dest="agent_sandbox", action="store_true", default=None)
+    a_cfg.add_argument("--no-agent-sandbox", dest="agent_sandbox", action="store_false", default=None)
+
+    p_prov = sub.add_parser("provider", help="Manage configured model routes, roles, images, or run a synthetic probe")
     psub = p_prov.add_subparsers(dest="provider_op", required=True)
     psub.add_parser("list")
+    p_padd = psub.add_parser("add", help="Add or replace a route in profiles.toml atomically")
+    p_padd.add_argument("--profile", default="standard")
+    p_padd.add_argument("--name", required=True)
+    p_padd.add_argument("--adapter", required=True)
+    p_padd.add_argument("--model", required=True)
+    p_padd.add_argument("--api-key-ref", default="")
+    p_padd.add_argument("--base-url", default="")
+    p_padd.add_argument("--endpoint", default="")
+    p_padd.add_argument("--reported", default="")
+    p_padd.add_argument("--effort", default="")
+    p_padd.add_argument("--thinking", action="store_true")
+    p_padd.add_argument("--service-tier", default="")
+    p_padd.add_argument("--allow-remote-private", action="store_true")
+    p_padd.add_argument("--context-window", type=int, default=None)
+    p_padd.add_argument("--compact-at", type=float, default=0.55)
+    p_padd.add_argument("--input-cost", type=float, default=None)
+    p_padd.add_argument("--output-cost", type=float, default=None)
+    p_prem = psub.add_parser("remove", help="Remove a route from profiles.toml")
+    p_prem.add_argument("--profile", required=True)
+    p_prem.add_argument("--name", required=True)
+    p_prole = psub.add_parser("set-role", help="Assign a role to a profile in profiles.toml")
+    p_prole.add_argument("--role", required=True)
+    p_prole.add_argument("--profile", required=True)
+    p_pimg = psub.add_parser("set-image", help="Pin a sandbox runtime image by @sha256 digest in profiles.toml")
+    p_pimg.add_argument("--runtime", required=True)
+    p_pimg.add_argument("--image", required=True)
+    p_pdef = psub.add_parser("set-defaults", help="Update top-level defaults in profiles.toml")
+    p_pdef.add_argument("--effort", default="")
+    p_pdef.add_argument("--workers", type=int, default=None)
+    p_pdef.add_argument("--timeout", type=int, default=None)
+    p_pdef.add_argument("--cooldown", type=int, default=None)
+    p_pdef.add_argument("--max-tokens", type=int, default=None)
+    p_pdef.add_argument("--lookup-rounds", type=int, default=None)
+    p_pdef.add_argument("--diff-max-chars", type=int, default=None)
+    p_pdef.add_argument("--lookup-max-chars", type=int, default=None)
     ptest = psub.add_parser("test")
     ptest.add_argument("--synthetic", action="store_true", required=True, help="Explicitly opt into a synthetic probe call")
     ptest.add_argument("--route", required=True, help="Route name from profiles.toml")
@@ -558,6 +695,12 @@ def build_parser() -> argparse.ArgumentParser:
     ssub = p_svc.add_subparsers(dest="service_op", required=True)
     srun = ssub.add_parser("run-once")
     srun.add_argument("--dry-run", action="store_true", help="Preview eligible PRs without billing")
+    sloop = ssub.add_parser("run", help="Continuously poll enrolled repositories")
+    sloop.add_argument("--interval", type=int, default=45, help="Polling interval in seconds")
+    sloop.add_argument("--max-cycles", type=int, default=0, help="Stop after N cycles (0 = run forever)")
+    ssched = ssub.add_parser("schedule", help="Generate OS-native periodic polling schedule")
+    ssched.add_argument("--interval-minutes", type=int, default=5)
+    ssched.add_argument("--task-name", default="PRKit-PR-Poller")
 
     p_sec = sub.add_parser("secret", help="Manage OS-protected secrets (DPAPI on Windows, mode-0600 on POSIX)")
     secsub = p_sec.add_subparsers(dest="secret_op", required=True)
@@ -580,10 +723,13 @@ def build_parser() -> argparse.ArgumentParser:
     renroll.add_argument("--app-id", type=int, default=0)
     renroll.add_argument("--app-key-ref", default="")
     renroll.add_argument("--token-ref", default="")
-    renroll.add_argument("--base", default="main")
+    renroll.add_argument("--base", default="", help="Allowed base branch(es), comma-separated (auto-detected from GitHub when omitted)")
     renroll.add_argument("--approve-external", action="store_true", help="Approve sending redacted diffs to external models")
     renroll.add_argument("--allow-forks", action="store_true", help="Allow reviewing fork PRs")
-    renroll.add_argument("--sandbox", action="store_true", help="Enable sandbox validation for this repository")
+    renroll.add_argument("--sandbox", action="store_true", help="Enable post-patch sandbox validation for this repository")
+    renroll.add_argument("--no-agent-sandbox", action="store_true", help="Disable container command execution inside agentic_sandbox agents")
+    renroll.add_argument("--max-auto-rounds", type=int, default=1, help="Max automatic review rounds per PR (1 = initial only)")
+    renroll.add_argument("--denied-paths", default="", help="Comma-separated folder/glob patterns models may never access")
     renroll.add_argument("--publish-summary", action="store_true", help="Post redacted advisory review summaries on GitHub PRs")
     renroll.add_argument("--ci-workflow", default="")
     renroll.add_argument("--required-jobs", default="", help="Comma-separated required CI job names")
@@ -594,16 +740,39 @@ def build_parser() -> argparse.ArgumentParser:
     rremove = reposub.add_parser("remove", help="Remove an enrolled repository from registry.toml")
     rremove.add_argument("--repo", required=True)
 
-    p_agent = sub.add_parser("agent", help="Inspect and validate configured agents in .prkit/project.toml")
+    p_agent = sub.add_parser("agent", help="Manage and validate configured agents in .prkit/project.toml")
     agsub = p_agent.add_subparsers(dest="agent_op", required=True)
     agsub.add_parser("list", help="List configured agents, roles, efforts, guides, and path scopes")
     agsub.add_parser("validate", help="Validate .prkit/project.toml agents and guide paths")
+    ag_add = agsub.add_parser("add", help="Create or update an [agents.<name>] entry in .prkit/project.toml")
+    ag_add.add_argument("--name", required=True)
+    ag_add.add_argument("--role", default="")
+    ag_add.add_argument("--goal", default="")
+    ag_add.add_argument("--instructions", default="")
+    ag_add.add_argument("--effort", default="")
+    ag_add.add_argument("--profile", default="")
+    ag_add.add_argument("--mode", choices=("fast_diff", "agentic_sandbox"), default="fast_diff")
+    ag_add.add_argument("--max-turns", type=int, default=8)
+    ag_add.add_argument("--guides", default="", help="Comma-separated guide paths or globs")
+    ag_add.add_argument("--paths", default="", help="Comma-separated writable/review paths or globs")
+    ag_add.add_argument("--exclude-paths", default="", help="Comma-separated excluded paths or globs")
+    ag_add.add_argument("--denied-paths", default="", help="Comma-separated hard-deny folders/globs")
+    ag_add.add_argument("--test-profiles", default="", help="Comma-separated test profile IDs")
+    ag_add.add_argument("--pr-trigger", choices=("always", "paths", "manual"), default="manual")
+    ag_add.add_argument("--audit-enabled", dest="audit_enabled", action="store_true", default=True)
+    ag_add.add_argument("--no-audit-enabled", dest="audit_enabled", action="store_false")
+    ag_add.add_argument("--sandbox", dest="agent_sandbox", action="store_true", default=True)
+    ag_add.add_argument("--no-sandbox", dest="agent_sandbox", action="store_false")
+    ag_add.add_argument("--max-findings", type=int, default=0)
+    ag_rem = agsub.add_parser("remove", help="Remove an [agents.<name>] entry from .prkit/project.toml")
+    ag_rem.add_argument("--name", required=True)
 
     p_art = sub.add_parser("artifact", help="Manage local PRKit review/audit artifacts")
     artsub = p_art.add_subparsers(dest="artifact_op", required=True)
     apurge = artsub.add_parser("purge", help="Purge old artifact directories from PRKIT_HOME/artifacts")
     apurge.add_argument("--days", type=int, default=30, help="Remove artifact directories older than N days (0 = all)")
     apurge.add_argument("--dry-run", action="store_true")
+    apurge.add_argument("--purge-db", action="store_true", help="Also delete matching SQLite audit run rows")
 
     sub.add_parser("demo", help="Run the no-key local golden-path demonstration")
 
@@ -661,7 +830,14 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
     if cmd == "init":
         return EXIT_OK, _cmd_init(args, repo_dir)
     if cmd == "doctor":
-        return EXIT_OK, _cmd_doctor(args, data_dir, repo_dir)
+        out = _cmd_doctor(args, data_dir, repo_dir)
+        has_error = (
+            not out["git_available"]
+            or (out["profiles"]["exists"] and not out["profiles"]["valid"])
+            or bool(out["registry"]["error"])
+            or (out["project_manifest"]["exists"] and not out["project_manifest"]["valid"])
+        )
+        return (EXIT_POLICY_ERROR if has_error else EXIT_OK), out
     if cmd == "demo":
         res = run_demo()
         return (EXIT_OK if res["local_unittest_passed"] else EXIT_ERROR), res
@@ -682,13 +858,84 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
             return EXIT_OK, {
                 "schema": SCHEMA_VERSION,
                 "effort": cfg.effort,
+                "default_profile": cfg.default_profile,
                 "strict_precision": cfg.strict_precision,
                 "roles": cfg.roles,
+                "images": cfg.images,
                 "profiles": {
-                    k: [{"name": r.name, "adapter": r.adapter, "model": r.model, "endpoint": r.endpoint} for r in v]
+                    k: [
+                        {
+                            "name": r.name,
+                            "adapter": r.adapter,
+                            "model": r.model,
+                            "endpoint": r.endpoint,
+                            "effort": r.effort,
+                            "context_window": r.context_window,
+                            "compact_at": r.compact_at,
+                            "api_key_ref": r.api_key_ref,
+                        }
+                        for r in v
+                    ]
                     for k, v in cfg.profiles.items()
                 },
             }
+        if args.provider_op == "add":
+            route = RouteConfig(
+                name=args.name,
+                adapter=args.adapter,
+                model=args.model,
+                api_key_ref=args.api_key_ref,
+                base_url=args.base_url,
+                endpoint=args.endpoint,
+                reported=args.reported,
+                thinking=bool(args.thinking),
+                service_tier=args.service_tier,
+                effort=args.effort.lower() if args.effort else "",
+                allow_remote_private=bool(args.allow_remote_private),
+                input_cost_per_mtok=args.input_cost,
+                output_cost_per_mtok=args.output_cost,
+                context_window=args.context_window,
+                compact_at=args.compact_at,
+            )
+            updated_profiles = dict(cfg.profiles)
+            existing_routes = [r for r in updated_profiles.get(args.profile, ()) if r.name != route.name]
+            existing_routes.append(route)
+            updated_profiles[args.profile] = tuple(existing_routes)
+            path = _write_profiles_atomic(data_dir, replace(cfg, profiles=updated_profiles))
+            return EXIT_OK, {"schema": SCHEMA_VERSION, "profile": args.profile, "route": route.name, "path": str(path)}
+        if args.provider_op == "remove":
+            if args.profile not in cfg.profiles:
+                raise ConfigError(f"Profile {args.profile!r} not found")
+            remaining = tuple(r for r in cfg.profiles[args.profile] if r.name != args.name)
+            if len(remaining) == len(cfg.profiles[args.profile]):
+                raise ConfigError(f"Route {args.name!r} not found in profile {args.profile!r}")
+            updated_profiles = dict(cfg.profiles)
+            updated_roles = dict(cfg.roles)
+            if remaining:
+                updated_profiles[args.profile] = remaining
+            else:
+                updated_profiles.pop(args.profile)
+                updated_roles = {k: v for k, v in updated_roles.items() if v != args.profile}
+            path = _write_profiles_atomic(data_dir, replace(cfg, profiles=updated_profiles, roles=updated_roles))
+            return EXIT_OK, {"schema": SCHEMA_VERSION, "removed": args.name, "profile": args.profile, "path": str(path)}
+        if args.provider_op == "set-role":
+            if args.profile not in cfg.profiles:
+                raise ConfigError(f"Profile {args.profile!r} is not defined in profiles.toml")
+            updated_roles = {**cfg.roles, args.role: args.profile}
+            path = _write_profiles_atomic(data_dir, replace(cfg, roles=updated_roles))
+            return EXIT_OK, {"schema": SCHEMA_VERSION, "role": args.role, "profile": args.profile, "path": str(path)}
+        if args.provider_op == "set-image":
+            updated_images = {**cfg.images, args.runtime: args.image}
+            path = _write_profiles_atomic(data_dir, replace(cfg, images=updated_images))
+            return EXIT_OK, {"schema": SCHEMA_VERSION, "runtime": args.runtime, "image": args.image, "path": str(path)}
+        if args.provider_op == "set-defaults":
+            updates: dict[str, Any] = {}
+            for attr in ("effort", "workers", "timeout", "cooldown", "max_tokens", "lookup_rounds", "diff_max_chars", "lookup_max_chars"):
+                val = getattr(args, attr)
+                if val is not None and val != "":
+                    updates[attr] = val.lower() if attr == "effort" else val
+            path = _write_profiles_atomic(data_dir, replace(cfg, **updates))
+            return EXIT_OK, {"schema": SCHEMA_VERSION, "updated": sorted(updates.keys()), "path": str(path)}
         router = ProviderRouter(cfg, secrets=SecretStore(data_dir), state=StateStore(data_dir / "prkit.sqlite"))
         resp = router.invoke(
             args.role,
@@ -719,11 +966,32 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
             platforms=plats, pool=args.pool, scope=args.scope, dry_run=bool(args.dry_run)
         )
     if cmd == "service":
+        if args.service_op == "schedule":
+            return EXIT_OK, plan_service_schedule(
+                interval_minutes=int(args.interval_minutes),
+                data_dir=data_dir if args.data_dir else None,
+                task_name=args.task_name,
+            )
         registry = load_registry(data_dir)
+        enabled = [e for e in registry.values() if e.enabled]
+        if args.service_op == "run":
+            interval = max(1, int(args.interval))
+            max_cycles = int(args.max_cycles) if int(args.max_cycles) > 0 else None
+            history: list[dict[str, Any]] = []
+            cycles = 0
+            while max_cycles is None or cycles < max_cycles:
+                cycle_res = []
+                for enrollment in enabled:
+                    engine = _make_engine(data_dir, enrollment)
+                    cycle_res.append(CoordinatorService(engine).reconcile_repo(enrollment, dry_run=False))
+                history.append({"cycle": cycles + 1, "repos": cycle_res})
+                cycles += 1
+                if max_cycles is not None and cycles >= max_cycles:
+                    break
+                time.sleep(interval)
+            return EXIT_OK, {"schema": SCHEMA_VERSION, "cycles": history}
         results = []
-        for enrollment in registry.values():
-            if not enrollment.enabled:
-                continue
+        for enrollment in enabled:
             engine = _make_engine(data_dir, enrollment)
             svc = CoordinatorService(engine)
             results.append(svc.reconcile_repo(enrollment, dry_run=bool(args.dry_run)))
@@ -735,6 +1003,8 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
         if args.secret_op == "delete":
             removed = store.delete(args.name)
             return EXIT_OK, {"schema": SCHEMA_VERSION, "name": args.name, "deleted": removed}
+        # Validate secret name BEFORE launching any interactive shell prompt (prevents command injection).
+        store.validate_name(args.name)
         if args.from_file:
             p = Path(args.from_file).expanduser()
             if not p.is_file():
@@ -781,6 +1051,9 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
                         "allowed_bases": list(e.allowed_bases),
                         "external_processing_approved": e.external_processing_approved,
                         "sandbox_enabled": e.sandbox_enabled,
+                        "agent_sandbox_enabled": e.agent_sandbox_enabled,
+                        "max_auto_rounds": e.max_auto_rounds,
+                        "denied_paths": list(e.denied_paths),
                     }
                     for e in reg.values()
                 ],
@@ -793,7 +1066,6 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
                 if e.full_name.casefold() == args.repo.casefold():
                     matched = True
                     if args.repo_op == "disable":
-                        from dataclasses import replace
                         kept.append(replace(e, enabled=False))
                 else:
                     kept.append(e)
@@ -805,6 +1077,7 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
             secrets = SecretStore(data_dir)
             repo_id = int(args.repo_id)
             base_branch = args.base
+            used_ambient_token = False
             if repo_id <= 0:
                 token = ""
                 if args.app_id and args.app_key_ref:
@@ -818,24 +1091,30 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
                     token = secrets.resolve(args.token_ref)
                 elif os.environ.get("GITHUB_TOKEN"):
                     token = os.environ["GITHUB_TOKEN"]
+                    used_ambient_token = True
                 gh = GitHubClient(host=args.host, token=token)
                 info = gh.get_repo(args.repo)
                 repo_id = int(info["id"])
                 if not args.base and info.get("default_branch"):
                     base_branch = str(info["default_branch"])
+            if not base_branch:
+                base_branch = "main"
             existing = list(load_registry(data_dir).values())
-            req_jobs = tuple(j.strip() for j in args.required_jobs.split(",") if j.strip())
+            req_jobs = _split_csv(args.required_jobs)
             new_entry = RepoEnrollment(
                 host=args.host.lower(),
                 installation_id=int(args.installation_id),
                 repo_id=repo_id,
                 full_name=args.repo,
                 enabled=True,
-                allowed_bases=tuple(b.strip() for b in base_branch.split(",") if b.strip()) or ("main",),
+                allowed_bases=_split_csv(base_branch) or ("main",),
                 external_processing_approved=bool(args.approve_external),
                 allow_forks=bool(args.allow_forks),
                 publish_github_summary=bool(args.publish_summary),
                 sandbox_enabled=bool(args.sandbox),
+                agent_sandbox_enabled=not bool(args.no_agent_sandbox),
+                max_auto_rounds=int(args.max_auto_rounds),
+                denied_paths=_split_csv(args.denied_paths),
                 max_usd_per_pr=float(args.max_usd),
                 max_tokens_per_pr=int(args.max_tokens),
                 enrolled_at=float(int(time.time())),
@@ -847,31 +1126,82 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
             )
             existing.append(new_entry)
             _write_registry_atomic(data_dir, _render_registry_toml(existing))
-            return EXIT_OK, {
+            out_enroll: dict[str, Any] = {
                 "schema": SCHEMA_VERSION,
                 "enrolled": args.repo,
                 "repo_id": repo_id,
+                "allowed_bases": list(new_entry.allowed_bases),
                 "registry": str(data_dir / "registry.toml"),
             }
+            if used_ambient_token:
+                out_enroll["warning"] = (
+                    "Enrolled using ambient GITHUB_TOKEN, but reviews require --token-ref env:GITHUB_TOKEN "
+                    "(or allow_ambient_env_github_token = true in registry.toml)."
+                )
+            return EXIT_OK, out_enroll
     if cmd == "agent":
+        manifest_path = repo_dir / ".prkit" / "project.toml"
+        if args.agent_op in ("add", "remove"):
+            if manifest_path.is_file():
+                manifest = load_project_manifest(repo_dir)
+            else:
+                manifest = ProjectManifest(schema=SCHEMA_VERSION, base=_detect_git_default_branch(repo_dir))
+            agents = dict(manifest.agents)
+            if args.agent_op == "remove":
+                if args.name not in agents:
+                    raise ConfigError(f"Agent {args.name!r} not found in .prkit/project.toml")
+                agents.pop(args.name)
+                audit_agents = tuple(a for a in manifest.audit.agents if a != args.name)
+                updated_manifest = replace(manifest, agents=agents, audit=replace(manifest.audit, agents=audit_agents))
+                saved = _write_manifest_atomic(repo_dir, updated_manifest)
+                return EXIT_OK, {"schema": SCHEMA_VERSION, "removed": args.name, "manifest": str(saved)}
+            new_agent = AgentConfig(
+                name=args.name,
+                role=args.role,
+                goal=args.goal,
+                instructions=args.instructions,
+                effort=args.effort.lower() if args.effort else "",
+                profile=args.profile,
+                mode=args.mode,
+                max_turns=int(args.max_turns),
+                test_profiles=_split_csv(args.test_profiles),
+                guides=_split_csv(args.guides),
+                paths=_split_csv(args.paths),
+                exclude_paths=_split_csv(args.exclude_paths),
+                denied_paths=_split_csv(args.denied_paths),
+                sandbox_enabled=bool(args.agent_sandbox),
+                pr_trigger=args.pr_trigger,
+                audit_enabled=bool(args.audit_enabled),
+                max_findings=int(args.max_findings),
+            )
+            agents[args.name] = new_agent
+            saved = _write_manifest_atomic(repo_dir, replace(manifest, agents=agents))
+            return EXIT_OK, {"schema": SCHEMA_VERSION, "agent": args.name, "manifest": str(saved)}
         manifest = load_project_manifest(repo_dir)
         if args.agent_op == "list":
             return EXIT_OK, {
                 "schema": SCHEMA_VERSION,
                 "automatic_roles": list(manifest.automatic_roles),
                 "audit_agents": list(manifest.audit.agents),
+                "denied_paths": list(manifest.denied_paths),
+                "agent_sandbox_enabled": manifest.agent_sandbox_enabled,
                 "agents": {
                     name: {
                         "role": a.role,
                         "goal": a.goal,
                         "effort": a.effort or "(inherit)",
                         "mode": a.mode,
+                        "max_turns": a.max_turns,
+                        "sandbox_enabled": a.sandbox_enabled,
                         "profile": a.profile or manifest.review_profile,
                         "guides": list(manifest.effective_guides(name)),
                         "paths": list(a.paths),
                         "exclude_paths": list(a.exclude_paths),
+                        "denied_paths": list(a.denied_paths),
+                        "test_profiles": list(a.test_profiles),
                         "pr_trigger": a.pr_trigger,
                         "audit_enabled": a.audit_enabled,
+                        "max_findings": a.max_findings,
                     }
                     for name, a in manifest.agents.items()
                 },
@@ -885,9 +1215,10 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
             ]
             if missing:
                 missing_guides[name] = missing
-        return EXIT_OK, {
+        is_valid = not missing_guides
+        return (EXIT_OK if is_valid else EXIT_POLICY_ERROR), {
             "schema": SCHEMA_VERSION,
-            "valid": not missing_guides,
+            "valid": is_valid,
             "agents_count": len(manifest.agents),
             "test_profiles": sorted(manifest.test_profiles.keys()),
             "missing_guides": missing_guides,
@@ -897,6 +1228,8 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
             art_root = data_dir / "artifacts"
             cutoff = time.time() - (max(0, int(args.days)) * 86400)
             removed: list[str] = []
+            db_purged = 0
+            state = StateStore(data_dir / "prkit.sqlite") if (args.purge_db and not args.dry_run) else None
             if art_root.is_dir():
                 for child in sorted(art_root.rglob("*")):
                     if child.is_dir() and (child.parent.name == "audits" or child.parent.name.startswith("pr-")):
@@ -904,7 +1237,16 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
                             removed.append(str(child))
                             if not args.dry_run:
                                 shutil.rmtree(child, ignore_errors=True)
-            return EXIT_OK, {"schema": SCHEMA_VERSION, "dry_run": bool(args.dry_run), "purged": removed}
+                                if state is not None and child.parent.name == "audits":
+                                    state.delete_audit_run(child.name)
+                                    db_purged += 1
+            return EXIT_OK, {
+                "schema": SCHEMA_VERSION,
+                "dry_run": bool(args.dry_run),
+                "purged": removed,
+                "db_rows_purged": db_purged,
+                "db_records_retained": not bool(args.purge_db),
+            }
     if cmd == "status":
         enrollment = _resolve_enrollment(data_dir, args.repo, repo_dir)
         engine = _make_engine(data_dir, enrollment)
@@ -950,6 +1292,47 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
     if cmd == "audit":
         import datetime as _dt
         op = args.audit_op
+        if op == "config":
+            manifest_path = repo_dir / ".prkit" / "project.toml"
+            manifest = (
+                load_project_manifest(repo_dir)
+                if manifest_path.is_file()
+                else ProjectManifest(schema=SCHEMA_VERSION, base=_detect_git_default_branch(repo_dir))
+            )
+            audit_updates: dict[str, Any] = {}
+            if args.schedule_utc:
+                audit_updates["schedule_utc"] = args.schedule_utc
+            if args.report_dir:
+                audit_updates["report_dir"] = args.report_dir
+            if args.report_filename_format:
+                audit_updates["report_filename_format"] = args.report_filename_format
+            if args.agents:
+                audit_updates["agents"] = _split_csv(args.agents)
+            if args.max_usd is not None:
+                audit_updates["max_usd_per_audit"] = float(args.max_usd)
+            if args.max_tokens is not None:
+                audit_updates["max_tokens_per_audit"] = int(args.max_tokens)
+            if args.max_files_per_agent is not None:
+                audit_updates["max_files_per_agent"] = int(args.max_files_per_agent)
+            if args.max_chars_per_agent is not None:
+                audit_updates["max_chars_per_agent"] = int(args.max_chars_per_agent)
+            if args.lookup_rounds is not None:
+                audit_updates["lookup_rounds"] = int(args.lookup_rounds)
+            if args.guide_max_chars is not None:
+                audit_updates["guide_max_chars"] = int(args.guide_max_chars)
+            manifest_updates: dict[str, Any] = {"audit": replace(manifest.audit, **audit_updates)}
+            if args.denied_paths is not None:
+                manifest_updates["denied_paths"] = _split_csv(args.denied_paths)
+            if args.agent_sandbox is not None:
+                manifest_updates["agent_sandbox_enabled"] = bool(args.agent_sandbox)
+            saved = _write_manifest_atomic(repo_dir, replace(manifest, **manifest_updates))
+            return EXIT_OK, {
+                "schema": SCHEMA_VERSION,
+                "manifest": str(saved),
+                "denied_paths": list(replace(manifest, **manifest_updates).denied_paths),
+                "agent_sandbox_enabled": replace(manifest, **manifest_updates).agent_sandbox_enabled,
+                "audit_updated": sorted(audit_updates.keys()),
+            }
         if op == "schedule":
             sched_time = args.time
             if not sched_time and (repo_dir / ".prkit" / "project.toml").is_file():
@@ -958,7 +1341,7 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
                 repo_dir=repo_dir,
                 schedule_utc=sched_time or "02:00",
                 data_dir=data_dir if args.data_dir else None,
-                approve_external=True,
+                approve_external=not bool(args.no_approve_external),
                 sandbox=bool(args.sandbox),
                 task_name=args.task_name,
             )
@@ -968,17 +1351,20 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
         if op == "run":
             external_ok = bool(args.approve_external)
             sandbox_ok = bool(args.sandbox)
-            if not external_ok or not sandbox_ok:
-                registry = load_registry(data_dir)
-                if detected_repo:
-                    try:
-                        enr = find_enrollment(registry, full_name=detected_repo)
-                        external_ok = external_ok or enr.external_processing_approved
-                        sandbox_ok = sandbox_ok or enr.sandbox_enabled
-                    except PRKitError:
-                        pass
+            agent_sb_ok = not bool(args.no_agent_sandbox)
+            denied_paths = _split_csv(args.denied_paths)
+            registry = load_registry(data_dir)
+            if detected_repo:
+                try:
+                    enr = find_enrollment(registry, full_name=detected_repo)
+                    external_ok = external_ok or enr.external_processing_approved
+                    sandbox_ok = sandbox_ok or enr.sandbox_enabled
+                    agent_sb_ok = agent_sb_ok and enr.agent_sandbox_enabled
+                    denied_paths = tuple(dict.fromkeys((*enr.denied_paths, *denied_paths)))
+                except PRKitError:
+                    pass
             explicit_agents = [a.strip() for a in args.agents.split(",") if a.strip()] or None
-            cli_paths = tuple(p.strip() for p in args.paths.split(",") if p.strip())
+            cli_paths = _split_csv(args.paths)
             audit_date = _dt.date.fromisoformat(args.date) if args.date else None
             out_path = Path(args.out).expanduser() if args.out else None
             return EXIT_OK, engine.run_audit(
@@ -992,6 +1378,8 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
                 out_path=out_path,
                 external_approved=external_ok,
                 sandbox_enabled=sandbox_ok,
+                agent_sandbox_enabled=agent_sb_ok,
+                denied_paths=denied_paths,
             )
         if op == "list":
             if not args.audit:
@@ -1004,10 +1392,22 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
                     }
                     run["usage"] = engine.state.audit_usage_totals(run["audit_id"])
                 return EXIT_OK, {"schema": SCHEMA_VERSION, "audits": runs}
-            aid = engine.resolve_audit_id("" if args.audit == "latest" else args.audit)
+            repo_filter = detected_repo if args.repo_dir else None
+            repo_path_filter = str(repo_dir.resolve()) if args.repo_dir else None
+            aid = engine.resolve_audit_id(
+                "" if args.audit == "latest" else args.audit,
+                repo_key=repo_filter,
+                repo_path=repo_path_filter,
+            )
             return EXIT_OK, engine.get_audit_view(aid)
+        repo_filter = detected_repo if args.repo_dir else None
+        repo_path_filter = str(repo_dir.resolve()) if args.repo_dir else None
         if op == "report":
-            aid = engine.resolve_audit_id("" if args.audit in ("", "latest") else args.audit)
+            aid = engine.resolve_audit_id(
+                "" if args.audit in ("", "latest") else args.audit,
+                repo_key=repo_filter,
+                repo_path=repo_path_filter,
+            )
             if args.format == "json" or args.as_json:
                 view = engine.get_audit_view(aid)
                 if args.out:
@@ -1017,7 +1417,11 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
             if args.out:
                 Path(args.out).write_text(md, encoding="utf-8", newline="\n")
             return EXIT_OK, md
-        aid = engine.resolve_audit_id("" if args.audit in ("", "latest") else args.audit)
+        aid = engine.resolve_audit_id(
+            "" if args.audit in ("", "latest") else args.audit,
+            repo_key=repo_filter,
+            repo_path=repo_path_filter,
+        )
         if op == "show":
             return EXIT_OK, engine.show_finding(aid, args.finding)
         if op in ("accept", "modify", "reject", "resolve"):

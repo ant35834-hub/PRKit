@@ -21,7 +21,10 @@ allow_forks = false
 publish_github_summary = false
 max_usd_per_pr = 2.0
 max_tokens_per_pr = 250000
-sandbox_enabled = false
+sandbox_enabled = false         # Post-patch validation sandbox (default off)
+agent_sandbox_enabled = true    # In-loop agentic_sandbox container execution (default on)
+max_auto_rounds = 1             # 1 = single initial round; >1 enables push re-reviews up to limit
+denied_paths = ["secrets/**"]   # Folders/globs models can never read, search, or write
 token_ref = "env:GITHUB_TOKEN"
 # Optional CI verification contract:
 # ci_workflow = "ci.yml"
@@ -35,7 +38,7 @@ token_ref = "env:GITHUB_TOKEN"
 
 The single place where model IDs, adapters, endpoints, effort levels (`low`, `medium`, `high`, `max`), and pinned sandbox images live. Changing models requires zero repository or workflow edits.
 
-Supported adapters: `openai`, `openrouter`, `anthropic`, `opencode_go`, `openai_compatible` (any `https://` or loopback OpenAI-compatible API), `local` (loopback only), and `mock`.
+Supported adapters: `openai`, `openrouter`, `anthropic`, `gemini`, `opencode_go`, `openai_compatible` (any `https://` or loopback OpenAI-compatible API), `local` (loopback only unless `allow_remote_private = true`), and `mock`.
 
 ```toml
 effort = "high"
@@ -96,12 +99,20 @@ Larger guide maps can live in `.prkit/guides.toml`. Operators without repository
 Define arbitrary specialist agents in `.prkit/project.toml` with their own role, goal, instructions, documentation (`guides`), code scopes (`paths` / `exclude_paths`), `effort` (`low`/`medium`/`high`/`max`), and route `profile`. These definitions apply to **both** PR reviews (via `pr_trigger = "always" | "paths" | "manual"`) and read-only codebase audits (`prkit audit run`).
 
 ```toml
+denied_paths = ["private/**"]   # Repo-wide hard-deny list (unioned with registry denied_paths)
+agent_sandbox_enabled = true    # Separate toggle for agentic_sandbox test execution (default true)
+
 [audit]
 schedule_utc = "02:00"
 report_dir = "audits"
 report_filename_format = "{day:02d}-{month:02d}-{year}-codebase-audit.md"
 agents = ["backend", "frontend"]
+max_usd_per_audit = 0.0         # 0 = unlimited
+max_tokens_per_audit = 0        # 0 = unlimited
+max_files_per_agent = 0         # 0 = unlimited
+max_chars_per_agent = 0         # 0 = default 120,000-char inline cap
 lookup_rounds = 2
+guide_max_chars = 0             # 0 = unlimited
 
 [agents.backend]
 role = "Backend & Security Auditor"
@@ -109,12 +120,22 @@ goal = "Find auth leaks, race conditions, and data integrity bugs."
 instructions = "Verify tenant boundaries and check error handling."
 effort = "max"
 profile = "standard"
+mode = "agentic_sandbox"        # fast_diff | agentic_sandbox
+max_turns = 8
+sandbox_enabled = true
+test_profiles = ["unit"]
 guides = ["docs/architecture.md", "SECURITY.md"]
-paths = ["server/**", "api/**"]
+paths = ["server/**", "api/**"] # Writable in sandbox; other non-denied files stay read-only
 exclude_paths = ["**/*.test.*"]
+denied_paths = ["server/legacy-keys/**"]
 pr_trigger = "paths"
 audit_enabled = true
 max_findings = 10
+
+[test_profiles.unit]
+command = ["python", "-B", "-m", "unittest"]
+image = "python:3.12-slim@sha256:<64-hex>"
+timeout_s = 300
 ```
 
 Run a read-only audit, inspect findings, and explicitly approve/apply, modify, or reject patches:

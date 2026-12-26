@@ -26,9 +26,14 @@ SENSITIVE_RE = re.compile(
     r"(?i)"
     r"oc_sk_[\w-]{10,}"
     r"|sk-(?:proj-|ant-|or-v1-|live-|test-)?[a-z0-9_-]{20,}"
+    r"|sk_(?:live|test)_[a-z0-9]{16,}"
     r"|rk_(?:live|test)_[a-z0-9]{16,}"
+    r"|whsec_[a-z0-9]{16,}"
     r"|gh[pousr]_\w{20,}"
     r"|github_pat_\w{20,}"
+    r"|hf_[a-z0-9]{20,}"
+    r"|npm_[a-z0-9]{20,}"
+    r"|SG\.[a-z0-9_-]{16,}\.[a-z0-9_-]{16,}"
     r"|xox[baprs]-[a-z0-9-]{16,}"
     r"|AKIA[0-9A-Z]{16}"
     r"|AIza[0-9A-Za-z_-]{35}"
@@ -45,6 +50,15 @@ RISK_RE = re.compile(
     r"|((?:api[-_]?key|password|token|secret)[\"']?\s*[:=]\s*[\"']?)([^\s,\"']{12,})"
 )
 
+_IDENTIFIER_ONLY_RE = re.compile(r"^[a-z_]+$")
+
+
+def _looks_like_unquoted_identifier(prefix: str, value: str) -> bool:
+    """Avoid redacting bare variable/function names like `password = get_user_password`."""
+    if prefix.rstrip().endswith(('"', "'")):
+        return False
+    return bool(_IDENTIFIER_ONLY_RE.fullmatch(value))
+
 EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b", re.IGNORECASE)
 
 CODE_SOURCE_EXTS = frozenset({
@@ -56,6 +70,7 @@ CODE_SOURCE_EXTS = frozenset({
 PRIVATE_PATH_RE = re.compile(
     r"(?i)(?:^|/)(?:"
     r"\.env(?:\.[^/]*)?"
+    r"|[^/]+\.env"
     r"|\.git(?:/|$)"
     r"|\.aws(?:/|$)"
     r"|\.ssh(?:/|$)"
@@ -107,7 +122,19 @@ def contains_secret(text: str) -> bool:
     """Return True if text matches known secret, credential, or high-risk patterns."""
     if not text:
         return False
-    return bool(contains_pem_private_key(text) or SENSITIVE_RE.search(text) or RISK_RE.search(text))
+    if contains_pem_private_key(text):
+        return True
+    for m in SENSITIVE_RE.finditer(text):
+        if m.group(1) and m.group(2) and _looks_like_unquoted_identifier(m.group(1), m.group(2)):
+            continue
+        return True
+    for m in RISK_RE.finditer(text):
+        if m.group(8) and m.group(9) and _looks_like_unquoted_identifier(m.group(8), m.group(9)):
+            continue
+        if m.group(1) and m.group(2) and _looks_like_unquoted_identifier(m.group(1), m.group(2)):
+            continue
+        return True
+    return False
 
 
 def redact_text(text: str) -> str:
@@ -118,17 +145,23 @@ def redact_text(text: str) -> str:
 
     def _mask_sensitive(m: re.Match[str]) -> str:
         if m.group(1) and m.group(2):
+            if _looks_like_unquoted_identifier(m.group(1), m.group(2)):
+                return m.group(0)
             return f"{m.group(1)}[redacted]"
         return "[redacted]"
 
     def _mask_risk(m: re.Match[str]) -> str:
         if m.group(1) and m.group(2):
+            if _looks_like_unquoted_identifier(m.group(1), m.group(2)):
+                return m.group(0)
             return f"{m.group(1)}[redacted]"
         if m.group(3) and m.group(4):
             return f"{m.group(3)}[redacted]"
         if m.group(5) and m.group(6) and m.group(7):
             return f"{m.group(5)}[redacted]{m.group(7)}"
         if m.group(8) and m.group(9):
+            if _looks_like_unquoted_identifier(m.group(8), m.group(9)):
+                return m.group(0)
             return f"{m.group(8)}[redacted]"
         return "[redacted]"
 
