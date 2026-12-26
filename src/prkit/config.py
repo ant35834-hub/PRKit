@@ -55,7 +55,7 @@ class RouteConfig:
     aliases: tuple[str, ...] = ()
     input_cost_per_mtok: float | None = None
     output_cost_per_mtok: float | None = None
-    context_window: int = 128_000
+    context_window: int | None = None
     compact_at: float = 0.55
 
 
@@ -289,9 +289,9 @@ def parse_profiles(data: dict[str, Any]) -> ProfilesConfig:
             route_effort = str(item.get("effort", "")).lower()
             if route_effort and route_effort not in VALID_EFFORTS:
                 raise ConfigError(f"Invalid effort {route_effort!r} on route {name!r}")
-            window = item.get("context_window", 128_000)
+            window = item.get("context_window")
             threshold = item.get("compact_at", 0.55)
-            if type(window) is not int or window <= 0:
+            if window is not None and (type(window) is not int or window <= 0):
                 raise ConfigError("context_window must be a positive token count")
             if type(threshold) not in (int, float) or not 0 <= threshold < 1:
                 raise ConfigError("compact_at must be a fraction below one (zero disables)")
