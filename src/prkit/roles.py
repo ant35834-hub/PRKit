@@ -297,6 +297,7 @@ def build_messages(
 
     context_obj: dict[str, Any] = {
         "checks": ci_report or {},
+        "assigned_files": sorted(json.loads(row)[0] for row in diff_text.splitlines() if row.strip()),
         "trusted_base_guides": guides_payload,
         "top_level_folders": sorted({p.split("/")[0] for p in source_lines}),
     }
@@ -316,7 +317,7 @@ def build_messages(
             prefetch.append({"file": fname, "line": 1})
 
     user_content = (
-        f"Trusted Context:\n{json.dumps(context_obj, ensure_ascii=False)}\n"
+        f"Trusted Context:\n{json.dumps(context_obj, ensure_ascii=False, sort_keys=True)}\n"
         f"Focus: {clean_line(focus)}\n"
         f"Diff:\n{diff_text}\n"
         f"Relevant Source Excerpts:\n{safe_lookup(source_lines, prefetch, max_queries=max_lookups, window_lines=lookup_lines, max_chars=lookup_max_chars)}"

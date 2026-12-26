@@ -16,6 +16,8 @@ import concurrent.futures
 import datetime as dt
 import getpass
 import json
+import shlex
+import re
 import subprocess
 import sys
 import time
@@ -34,11 +36,11 @@ from prkit.config import (
 )
 from prkit.errors import ConfigError, PatchError, PolicyError
 from prkit.patches import apply_verified_patches, build_patch, is_safe_finding_path, sha256_bytes
-from prkit.providers import ProviderResponse, ProviderRouter
+from prkit.providers import ProviderRouter, ReviewSession, error_detail
 from prkit.redact import clean_line, contains_pem_private_key, is_private_path, scrub_markdown
 from prkit.roles import DEFAULT_ROLE_GUIDES, expand_guide_paths, matches_path_scope, safe_lookup
 from prkit.sandbox import validate_patch_in_sandbox
-from prkit.state import StateStore
+from prkit.state import cache_stats, StateStore
 
 VALID_SEVERITIES = frozenset({"critical", "high", "medium", "low"})
 VALID_CATEGORIES = frozenset(
@@ -333,7 +335,7 @@ def build_audit_messages(
         context_obj["truncated_guides"] = truncated_guides
 
     user_content = (
-        f"Audit Context:\n{json.dumps(context_obj, ensure_ascii=False)}\n"
+        f"Audit Context:\n{json.dumps(context_obj, ensure_ascii=False, sort_keys=True)}\n"
         f"Focus: {clean_line(focus)}\n"
         f"Assigned Source Files:\n" + "\n".join(excerpts)
     )
@@ -367,6 +369,7 @@ def render_audit_markdown(
         title_date = audit_run["audit_date"]
 
     total_prompt = sum(int(r.get("prompt_tokens") or 0) for r in agent_runs)
+    cached = sum(int(r.get("cached_prompt_tokens") or 0) for r in agent_runs)
     total_completion = sum(int(r.get("completion_tokens") or 0) for r in agent_runs)
     total_cost = sum(float(r.get("cost_usd") or 0.0) for r in agent_runs)
 
@@ -381,10 +384,12 @@ def render_audit_markdown(
         f"- **Findings:** {len(findings)} total ({sum(1 for f in findings if f['resolution'] == 'open')} open)",
         f"- **Token Usage / Est. Cost:** {total_prompt + total_completion:,} tokens (${total_cost:.4f})",
         "",
+        f"**Prompt cache:** {cached:,} / {total_prompt:,} tokens ({100 * cached / max(1, total_prompt):.2f}%)",
+        "",
         "## Agent Coverage",
         "",
-        "| Agent | State | Effort | Route | Files | Findings | Tokens | Diagnosis |",
-        "|---|---|---|---|---:|---:|---:|---|",
+        "| Agent | State | Effort | Route | Files | Findings | Tokens | Cache hit | Diagnosis |",
+        "|---|---|---|---|---:|---:|---:|---:|---|",
     ]
     findings_per_agent: dict[str, int] = {}
     for f in findings:
@@ -395,7 +400,7 @@ def render_audit_markdown(
         diag = (r.get("diagnosis") or "").replace("|", "/").replace("\n", " ")[:120]
         lines.append(
             f"| `{r['agent']}` | `{r['state']}` | `{r.get('effort') or '-'}` | `{r.get('route_label') or '-'}` "
-            f"| {r.get('files_assigned', 0)} | {findings_per_agent.get(r['agent'], 0)} | {toks:,} | {diag} |"
+            f"| {r.get('files_assigned', 0)} | {findings_per_agent.get(r['agent'], 0)} | {toks:,} | {cache_stats(r)['cache_hit_percent']}% | {diag} |"
         )
 
     lines.extend(["", "## Findings Summary", ""])
@@ -467,30 +472,37 @@ def plan_audit_schedule(
     task_name: str = "PRKit-Daily-Codebase-Audit",
 ) -> dict[str, Any]:
     """Generate OS-native scheduling instructions (Windows Task Scheduler & POSIX cron) for daily audits."""
+    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", schedule_utc):
+        raise ConfigError("Expected UTC time HH:MM")
     hour_str, min_str = schedule_utc.split(":")
     hour, minute = int(hour_str), int(min_str)
 
-    cmd_parts = ["prkit", "audit", "run", "--repo-dir", str(repo_dir)]
+    cmd_parts = ["prkit", "--repo-dir", str(repo_dir)]
     if data_dir is not None:
         cmd_parts.extend(["--data-dir", str(data_dir)])
+    cmd_parts.extend(["audit", "run"])
     if approve_external:
         cmd_parts.append("--approve-external")
     if sandbox:
         cmd_parts.append("--sandbox")
-    command_line = " ".join(f'"{p}"' if " " in p else p for p in cmd_parts)
-
-    cron_expr = f"{minute} {hour} * * *"
-    cron_line = f"{cron_expr} TZ=UTC {command_line}"
+    command_line = subprocess.list2cmdline(cmd_parts)
+    cron_cmd = shlex.join(cmd_parts).replace("%", r"\%")
+    cron_line = f"CRON_TZ=UTC\n{minute} {hour} * * * {cron_cmd}"
 
     # Convert UTC HH:MM to local time preview for Windows Task Scheduler (which triggers in local time unless UTC Z is used)
     now_utc = dt.datetime.now(dt.timezone.utc).replace(hour=hour, minute=minute, second=0, microsecond=0)
     local_dt = now_utc.astimezone()
     start_boundary_utc = now_utc.strftime("%Y-%m-%dT%H:%M:00Z")
 
+    arguments = subprocess.list2cmdline(cmd_parts[1:]).replace("'", "''")
+    working_dir = str(repo_dir).replace("'", "''")
+    escaped_name = task_name.replace("'", "''")
     ps_command = (
-        f"$action = New-ScheduledTaskAction -Execute 'prkit' -Argument '{' '.join(cmd_parts[1:])}' -WorkingDirectory '{repo_dir}'; "
+        "$exe = (Get-Command prkit -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source; "
+        f"$action = New-ScheduledTaskAction -Execute $exe -Argument '{arguments}' -WorkingDirectory '{working_dir}'; "
         f"$trigger = New-ScheduledTaskTrigger -Daily -At '{local_dt.strftime('%H:%M')}'; "
-        f"Register-ScheduledTask -TaskName '{task_name}' -Action $action -Trigger $trigger -Description 'PRKit daily read-only codebase audit ({schedule_utc} UTC)' -Force"
+        f"$trigger.StartBoundary = '{start_boundary_utc}'; "
+        f"Register-ScheduledTask -TaskName '{escaped_name}' -Action $action -Trigger $trigger -Description 'PRKit daily read-only codebase audit ({schedule_utc} UTC)' -Force"
     )
 
     return {
@@ -607,12 +619,6 @@ class AuditEngine:
                     (agent_cfg.profile if agent_cfg and agent_cfg.profile else None)
                     or (manifest.review_profile if manifest and agent_name not in self.profiles.roles else None)
                 )
-                attempts = 0
-                total_pt = 0
-                total_ct = 0
-                total_cost: float | None = None
-                final_resp: ProviderResponse | None = None
-                agent_test_history: list[dict[str, Any]] = []
 
                 if is_agentic:
                     agent_tp = (
@@ -624,84 +630,44 @@ class AuditEngine:
                         images=self.profiles.images,
                         test_profiles=agent_tp,
                         sandbox_enabled=True,
-                        allow_os_fallback=True,
                     )
-                    try:
-                        final_resp, attempts, total_pt, total_ct, total_cost, agent_test_history = run_agentic_loop(
-                            router=self.router,
-                            role=agent_name,
-                            session_id=session_id,
-                            messages=messages,
-                            session=sb_session,
-                            max_turns=agent_cfg.max_turns if agent_cfg else 8,
-                            external_approved=external_approved,
-                            profile_override=profile_override,
-                            effort_override=effective_effort,
-                        )
-                    except Exception as exc:
-                        self.state.upsert_audit_agent_run(
-                            audit_id,
-                            agent_name,
-                            state="failed",
-                            effort=effective_effort,
-                            files_assigned=len(assigned),
-                            attempts=max(1, attempts),
-                            prompt_tokens=total_pt,
-                            completion_tokens=total_ct,
-                            cost_usd=total_cost,
-                            error_category=getattr(exc, "code", type(exc).__name__),
-                        )
-                        raise
                 else:
-                    for step in range(audit_cfg.lookup_rounds + 1):
-                        attempts += 1
-                        try:
-                            resp = self.router.invoke(
-                                agent_name,
-                                f"{session_id}-s{step}",
-                                messages,
-                                external_approved=external_approved,
-                                profile_override=profile_override,
-                                effort_override=effective_effort,
-                            )
-                        except Exception as exc:
-                            self.state.upsert_audit_agent_run(
-                                audit_id,
-                                agent_name,
-                                state="failed",
-                                effort=effective_effort,
-                                files_assigned=len(assigned),
-                                attempts=attempts,
-                                prompt_tokens=total_pt,
-                                completion_tokens=total_ct,
-                                cost_usd=total_cost,
-                                error_category=getattr(exc, "code", type(exc).__name__),
-                            )
-                            raise
-
-                        total_pt += resp.prompt_tokens
-                        total_ct += resp.completion_tokens
-                        if resp.cost_usd is not None:
-                            total_cost = (total_cost or 0.0) + resp.cost_usd
-
-                        parsed = resp.parsed
-                        if step < audit_cfg.lookup_rounds and isinstance(parsed.get("lookups"), list):
-                            retrieved = safe_lookup(
-                                source_lines,
-                                parsed["lookups"],
-                                max_queries=self.profiles.max_lookups,
-                                window_lines=self.profiles.lookup_lines,
-                                max_chars=self.profiles.lookup_max_chars,
-                            )
-                            messages.append({"role": "assistant", "content": json.dumps(parsed)})
-                            messages.append({
-                                "role": "user",
-                                "content": f"Read-only lookup results. Continue or return final JSON findings now.\n{retrieved}",
-                            })
-                            continue
-                        final_resp = resp
-                        break
-
+                    sb_session = None
+                usage = ReviewSession()
+                try:
+                    final_resp, attempts, total_pt, total_ct, total_cost, agent_test_history = run_agentic_loop(
+                        router=self.router,
+                        role=agent_name,
+                        session_id=session_id,
+                        messages=messages,
+                        session=sb_session,
+                        usage=usage,
+                        lookup=lambda queries: safe_lookup(
+                            source_lines, queries, max_queries=self.profiles.max_lookups,
+                            window_lines=self.profiles.lookup_lines, max_chars=self.profiles.lookup_max_chars,
+                        ),
+                        max_turns=agent_cfg.max_turns if is_agentic else audit_cfg.lookup_rounds,
+                        external_approved=external_approved,
+                        profile_override=profile_override,
+                        effort_override=effective_effort,
+                    )
+                except Exception as exc:
+                    self.state.upsert_audit_agent_run(
+                        audit_id,
+                        agent_name,
+                        state="failed",
+                        effort=effective_effort,
+                        files_assigned=len(assigned),
+                        attempts=usage.attempts,
+                        prompt_tokens=usage.prompt,
+                        cached_prompt_tokens=usage.cached,
+                        cache_creation_input_tokens=usage.created,
+                        completion_tokens=usage.completion,
+                        cost_usd=usage.cost,
+                        error_detail=error_detail(exc),
+                        error_category=getattr(exc, "code", type(exc).__name__),
+                    )
+                    raise
                 if final_resp is None or not isinstance(final_resp.parsed.get("findings"), list):
                     self.state.upsert_audit_agent_run(
                         audit_id,
@@ -711,9 +677,12 @@ class AuditEngine:
                         files_assigned=len(assigned),
                         attempts=attempts,
                         prompt_tokens=total_pt,
+                        cached_prompt_tokens=usage.cached,
+                        cache_creation_input_tokens=usage.created,
                         completion_tokens=total_ct,
                         cost_usd=total_cost,
                         error_category="incomplete_response",
+                        error_detail="No findings list after final synthesis",
                     )
                     raise ConfigError(f"Audit agent {agent_name!r} did not return a valid findings list")
 
@@ -781,7 +750,6 @@ class AuditEngine:
                                 self.profiles.images,
                                 enabled=sandbox_enabled,
                                 test_profiles=(manifest.test_profiles if manifest else None),
-                                allow_os_fallback=is_agentic,
                             )
                             if agent_test_history:
                                 val["agent_test_runs"] = agent_test_history
@@ -804,6 +772,8 @@ class AuditEngine:
                     files_assigned=len(assigned),
                     attempts=attempts,
                     prompt_tokens=total_pt,
+                    cached_prompt_tokens=usage.cached,
+                    cache_creation_input_tokens=usage.created,
                     completion_tokens=total_ct,
                     cost_usd=total_cost,
                     diagnosis=diagnosis,
@@ -936,6 +906,10 @@ class AuditEngine:
                     "route": r["route_label"],
                     "files_assigned": r["files_assigned"],
                     "attempts": r["attempts"],
+                    **cache_stats(r),
+                    "cache_creation_input_tokens": r["cache_creation_input_tokens"],
+                    "error_category": r["error_category"],
+                    "error_detail": r["error_detail"],
                     "prompt_tokens": r["prompt_tokens"],
                     "completion_tokens": r["completion_tokens"],
                     "cost_usd": r["cost_usd"],

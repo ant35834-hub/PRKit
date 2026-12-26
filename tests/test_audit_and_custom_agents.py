@@ -286,6 +286,13 @@ def test_end_to_end_codebase_audit_report_and_explicit_approval(tmp_path: Path):
     shown = engine.show_finding(result["audit_id"], "A-backend_auditor-1")
     assert shown["patch"] and "tenant_id" in shown["patch"]
 
+    run_cli(["setup", "--data-dir", str(data_dir), "--demo-profile"])
+    code, preview = run_cli(["audit", "accept", "--finding", "A-backend_auditor-1",
+                             "--dry-run", "--repo-dir", str(repo), "--data-dir", str(data_dir)])
+    assert code == 0 and preview["apply"]["dry_run"]
+    assert engine.get_audit_view(result["audit_id"])["findings_open"] == 1
+    assert _git(repo, "status", "--porcelain") == ""
+
     decided = engine.decide_finding(
         result["audit_id"],
         "A-backend_auditor-1",
@@ -451,7 +458,24 @@ def test_gemini_adapter_local_private_and_5xx_cooldown(monkeypatch, tmp_path: Pa
     assert len([u for u in seen if "gemini" in u]) == 1  # skipped on 2nd call due to cooldown
 
 
-def test_multi_turn_agentic_sandbox_write_test_and_verify(tmp_path: Path):
+def test_multi_turn_agentic_sandbox_write_test_and_verify(tmp_path: Path, monkeypatch):
+    import os
+
+    image = os.environ.get("PRKIT_TEST_PYTHON_IMAGE")
+    if not image:
+        # Offline contract test. Set PRKIT_TEST_PYTHON_IMAGE to exercise the real container.
+        image = "python@sha256:" + "0" * 64
+
+        def container(runtime, files, cmd, digest, **kw):
+            assert digest == image and "test_calc.py" in files
+            fixed = "if b == 0" in files["calc.py"]
+            return {"harness": " ".join(cmd), "exit_code": 0 if fixed else 1,
+                    "stderr": "" if fixed else "ZeroDivisionError", "isolation_tier": "container"}
+
+        for module in ("prkit.agent_loop", "prkit.sandbox"):
+            monkeypatch.setattr(module + ".find_docker_binary", lambda: "docker")
+            monkeypatch.setattr(module + ".run_command_in_container", container)
+
     repo = tmp_path / "agentic_repo"
     repo.mkdir()
     _git(repo, "init", "-b", "main")
@@ -477,7 +501,7 @@ def test_multi_turn_agentic_sandbox_write_test_and_verify(tmp_path: Path):
     _git(repo, "commit", "-m", "init")
 
     data_dir = tmp_path / "home"
-    profiles = parse_profiles({"effort": "max", "standard": [{"name": "m", "adapter": "mock", "model": "mock-ag"}]})
+    profiles = parse_profiles({"effort": "max", "images": {"python": image}, "standard": [{"name": "m", "adapter": "mock", "model": "mock-ag"}]})
     state = StateStore(data_dir / "prkit.sqlite")
     turn = {"n": 0}
 
@@ -502,7 +526,7 @@ def test_multi_turn_agentic_sandbox_write_test_and_verify(tmp_path: Path):
                 ]
             }
         if turn["n"] == 2:
-            # Verify real failure output (ZeroDivisionError) was returned to the agent!
+            # Verify failure output (ZeroDivisionError) was returned to the agent!
             assert "ZeroDivisionError" in messages[-1]["content"]
             # Turn 2: agent fixes calc.py in the ephemeral sandbox and re-runs test -> should PASS
             return {

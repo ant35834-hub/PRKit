@@ -45,7 +45,7 @@ from prkit.providers import ProviderRouter
 from prkit.runners import diagnose_network, discover_host, generate_ci_workflow, plan_host_registration, validate_suites
 from prkit.sandbox import find_docker_binary
 from prkit.secrets import SecretStore, default_data_dir
-from prkit.state import StateStore
+from prkit.state import StateStore, cache_stats
 
 AGENTS_START = "<!-- prkit:agents:start -->"
 AGENTS_END = "<!-- prkit:agents:end -->"
@@ -416,6 +416,8 @@ def _cmd_doctor(args: argparse.Namespace, data_dir: Path, repo_dir: Path) -> dic
         "schema": SCHEMA_VERSION,
         "version": __version__,
         "paid_calls_made": 0,
+        "endpoint_warnings": StateStore(data_dir / "prkit.sqlite").endpoint_warnings()
+        if (data_dir / "prkit.sqlite").is_file() else [],
         "data_dir": str(data_dir),
         "git_available": bool(shutil.which("git")),
         "docker_available": bool(find_docker_binary()),
@@ -429,8 +431,14 @@ def _cmd_doctor(args: argparse.Namespace, data_dir: Path, repo_dir: Path) -> dic
     return out
 
 
+class PRKitParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("epilog", "Global flags before or after commands: --repo-dir PATH, --data-dir PATH, --json")
+        super().__init__(*args, **kwargs)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = PRKitParser(
         prog="prkit",
         description="PRKit: Independent AI peer review for AI-assisted development.",
     )
@@ -467,7 +475,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="Inspect PR review rounds, open findings, and token/cost usage")
     p_status.add_argument("--pr", type=int, required=True)
     p_status.add_argument("--repo", default="")
-    p_status.add_argument("--json", action="store_true", dest="as_json")
 
     p_rev = sub.add_parser("review", help="Run, inspect, decide, and verify PR reviews")
     rsub = p_rev.add_subparsers(dest="review_op", required=True)
@@ -475,14 +482,13 @@ def build_parser() -> argparse.ArgumentParser:
         rp = rsub.add_parser(op_name)
         rp.add_argument("--pr", type=int, required=True)
         rp.add_argument("--repo", default="")
-        rp.add_argument("--json", action="store_true", dest="as_json")
         if op_name in ("resume", "request"):
             rp.add_argument("--request", default="initial" if op_name == "resume" else "")
         if op_name == "request":
             rp.add_argument("--role", default="")
             rp.add_argument("--focus", default="")
         if op_name in ("show", "accept", "modify", "reject", "resolve"):
-            rp.add_argument("--finding", required=True)
+            rp.add_argument("--finding", required=True, help="Finding ID (comma-separated IDs for batch decisions)")
         if op_name in ("accept", "modify"):
             rp.add_argument("--apply", action="store_true", dest="apply_patch")
             rp.add_argument("--dry-run", action="store_true", help="Verify patch in isolated index without touching working tree")
@@ -503,23 +509,19 @@ def build_parser() -> argparse.ArgumentParser:
     a_run.add_argument("--out", default="", help="Override Markdown report output path")
     a_run.add_argument("--approve-external", action="store_true", help="Explicitly approve sending redacted excerpts to external models")
     a_run.add_argument("--sandbox", action="store_true", help="Validate proposed patches/tests in isolated Docker sandbox")
-    a_run.add_argument("--json", action="store_true", dest="as_json")
 
     a_list = asub.add_parser("list", help="List past audit runs or findings for a specific/latest audit")
     a_list.add_argument("--audit", default="", help="Audit ID (omit to list recent runs; pass 'latest' for latest findings)")
-    a_list.add_argument("--json", action="store_true", dest="as_json")
 
     a_report = asub.add_parser("report", help="Print or write the Markdown/JSON report for an audit")
     a_report.add_argument("--audit", default="", help="Audit ID (defaults to latest audit)")
     a_report.add_argument("--format", choices=("markdown", "json"), default="markdown")
     a_report.add_argument("--out", default="", help="Optional path to write report")
-    a_report.add_argument("--json", action="store_true", dest="as_json")
 
     for op_name in ("show", "accept", "modify", "reject", "resolve"):
         ap = asub.add_parser(op_name, help=f"{op_name.capitalize()} an audit finding")
         ap.add_argument("--audit", default="", help="Audit ID (defaults to latest audit)")
-        ap.add_argument("--finding", required=True, help="Finding ID (e.g. A-backend-1)")
-        ap.add_argument("--json", action="store_true", dest="as_json")
+        ap.add_argument("--finding", required=True, help="Finding ID or comma-separated batch")
         if op_name in ("accept", "modify"):
             ap.add_argument("--apply", action="store_true", dest="apply_patch", help="Apply verified patch to working tree")
             ap.add_argument("--dry-run", action="store_true", help="Verify patch in isolated index without touching working tree")
@@ -533,7 +535,6 @@ def build_parser() -> argparse.ArgumentParser:
     a_sched.add_argument("--time", default="", help="Daily UTC time in HH:MM format (defaults to [audit].schedule_utc or 02:00)")
     a_sched.add_argument("--task-name", default="PRKit-Daily-Codebase-Audit")
     a_sched.add_argument("--sandbox", action="store_true")
-    a_sched.add_argument("--json", action="store_true", dest="as_json")
 
     p_prov = sub.add_parser("provider", help="Inspect configured model routes or run an explicit synthetic probe")
     psub = p_prov.add_subparsers(dest="provider_op", required=True)
@@ -937,7 +938,7 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
                 action=op,
                 reason=getattr(args, "reason", ""),
                 evidence=getattr(args, "evidence", ""),
-                apply_patch=bool(getattr(args, "apply_patch", False)),
+                apply_patch=bool(getattr(args, "apply_patch", False) or getattr(args, "dry_run", False)),
                 dry_run=bool(getattr(args, "dry_run", False)),
                 repo_dir=repo_dir,
             )
@@ -992,6 +993,13 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
         if op == "list":
             if not args.audit:
                 runs = engine.state.list_audit_runs()
+                for run in runs:
+                    run["agents"] = {
+                        r["agent"]: {"state": r["state"], "error_category": r["error_category"],
+                                     "error_detail": r["error_detail"], **cache_stats(r)}
+                        for r in engine.state.list_audit_agent_runs(run["audit_id"])
+                    }
+                    run["usage"] = engine.state.audit_usage_totals(run["audit_id"])
                 return EXIT_OK, {"schema": SCHEMA_VERSION, "audits": runs}
             aid = engine.resolve_audit_id("" if args.audit == "latest" else args.audit)
             return EXIT_OK, engine.get_audit_view(aid)
@@ -1016,7 +1024,7 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
                 action=op,
                 reason=getattr(args, "reason", ""),
                 evidence=getattr(args, "evidence", ""),
-                apply_patch=bool(getattr(args, "apply_patch", False)),
+                apply_patch=bool(getattr(args, "apply_patch", False) or getattr(args, "dry_run", False)),
                 dry_run=bool(getattr(args, "dry_run", False)),
                 repo_dir=repo_dir,
                 allow_base_branch=bool(getattr(args, "allow_base_branch", False)),

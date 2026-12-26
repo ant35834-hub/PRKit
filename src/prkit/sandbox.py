@@ -1,8 +1,6 @@
 """Isolated sandbox for validating reviewer-proposed patches and running agentic tests.
 
 Security properties:
-- Never executes arbitrary model-supplied shell commands; only runs approved harnesses
-  (`python -B -m unittest`, `node --test`, or trusted project-defined `TestProfileConfig` commands).
 - Container backend supports Docker and rootless Podman with pinned `@sha256:` image digests
   (`--pull=never`), `--network=none`, `--read-only`, `--cap-drop=ALL`,
   `--security-opt=no-new-privileges`, `--user=65534:65534`, zero host bind mounts,
@@ -11,17 +9,15 @@ Security properties:
   agents (in agentic mode) and reviewers can inspect real compiler/test output.
 - Copies full repository context (not just a single parent directory) so cross-directory
   imports and project manifests (`package.json`, `pyproject.toml`, `conftest.py`) work.
-- Reports `isolation_tier` explicitly (`container` | `os_sandbox` | `none`).
+- Reports `isolation_tier` explicitly (`container` | `none`).
 """
 from __future__ import annotations
 
 import io
-import os
 import re
 import shutil
 import subprocess
 import tarfile
-import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
@@ -139,61 +135,6 @@ def run_command_in_container(
         }
 
 
-def run_command_in_temp_workspace(
-    files: dict[str, str],
-    harness_cmd: list[str],
-    *,
-    timeout_s: int = 300,
-    output_max_chars: int = 16_000,
-) -> dict[str, Any]:
-    """Run an approved test command in an ephemeral isolated temp directory with sanitized env.
-
-    Used only when explicitly permitted as an OS-level fallback when no container runtime is
-    available. Explicitly reports `isolation_tier = "os_sandbox"`. Never touches the real repo.
-    """
-    with tempfile.TemporaryDirectory(prefix="prkit-ws-") as tmp:
-        ws = Path(tmp)
-        for rel, content in files.items():
-            if not is_safe_finding_path(rel):
-                continue
-            target = ws / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
-
-        # Strip secret-bearing env vars; keep only minimal PATH / system roots needed to run tools
-        safe_env_keys = ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "HOME", "USERPROFILE", "PATHEXT")
-        clean_env = {k: v for k, v in os.environ.items() if k.upper() in safe_env_keys}
-        clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
-        clean_env["CI"] = "1"
-
-        try:
-            proc = subprocess.run(
-                harness_cmd,
-                cwd=str(ws),
-                env=clean_env,
-                timeout=timeout_s,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            return {
-                "harness": " ".join(harness_cmd),
-                "exit_code": proc.returncode,
-                "stdout": _format_output(proc.stdout, max_chars=output_max_chars),
-                "stderr": _format_output(proc.stderr, max_chars=output_max_chars),
-                "isolation_tier": "os_sandbox",
-            }
-        except (OSError, subprocess.SubprocessError) as exc:
-            return {
-                "harness": " ".join(harness_cmd),
-                "exit_code": -1,
-                "error": f"{type(exc).__name__}: {exc}",
-                "stdout": "",
-                "stderr": "",
-                "isolation_tier": "os_sandbox",
-            }
-
-
 def run_harness_in_docker(
     docker_bin: str,
     files: dict[str, str],
@@ -231,9 +172,8 @@ def run_test_profile(
     profile: TestProfileConfig,
     *,
     container_bin: str | None = None,
-    allow_os_fallback: bool = False,
 ) -> dict[str, Any]:
-    """Execute a trusted project-defined TestProfileConfig in container or explicit OS-sandbox fallback."""
+    """Execute a trusted project-defined TestProfileConfig in a pinned container."""
     runtime_bin = container_bin or find_docker_binary()
     if runtime_bin and profile.image:
         return run_command_in_container(
@@ -247,12 +187,6 @@ def run_test_profile(
             pids_limit=profile.pids_limit,
             tmpfs_work=profile.tmpfs_work,
             tmpfs_tmp=profile.tmpfs_tmp,
-        )
-    if allow_os_fallback:
-        return run_command_in_temp_workspace(
-            files,
-            list(profile.command),
-            timeout_s=profile.timeout_s,
         )
     return {
         "harness": " ".join(profile.command),
@@ -271,7 +205,6 @@ def validate_patch_in_sandbox(
     enabled: bool = False,
     docker_bin: str | None = None,
     test_profiles: dict[str, TestProfileConfig] | None = None,
-    allow_os_fallback: bool = False,
 ) -> dict[str, Any]:
     """Validate changed files + regression test in an isolated sandbox if enabled.
 
@@ -286,7 +219,7 @@ def validate_patch_in_sandbox(
         return {"status": "untested", "reason": "no_regression_test_in_patch", "isolation_tier": "none"}
 
     docker = docker_bin or find_docker_binary()
-    if not docker and not allow_os_fallback:
+    if not docker:
         return {"status": "unverified", "reason": "docker_unavailable", "isolation_tier": "none"}
 
     # Full repository context for both before (original code + new test) and after (fixed code + new test)
@@ -296,20 +229,14 @@ def validate_patch_in_sandbox(
 
     results: dict[str, Any] = {}
     all_confirmed = True
-    isolation_tier = "container" if docker else "os_sandbox"
+    isolation_tier = "container"
 
     if tests:
         for test_path in tests:
             if test_path.endswith(".py"):
                 runtime = "python"
-                harness_cmd = [
-                    "python", "-B", "-m", "unittest", "discover",
-                    "-s", Path(test_path).parent.as_posix(),
-                    "-p", Path(test_path).name,
-                ]
             elif test_path.endswith((".js", ".mjs", ".cjs")):
                 runtime = "node"
-                harness_cmd = ["node", "--test", "./" + test_path]
             else:
                 return {
                     "status": "unverified",
@@ -323,10 +250,6 @@ def validate_patch_in_sandbox(
                     before_res = run_harness_in_docker(docker, before_files, test_path, image)
                     after_res = run_harness_in_docker(docker, after_files, test_path, image)
                     isolation_tier = "container"
-                elif allow_os_fallback:
-                    before_res = run_command_in_temp_workspace(before_files, harness_cmd)
-                    after_res = run_command_in_temp_workspace(after_files, harness_cmd)
-                    isolation_tier = "os_sandbox"
                 else:
                     return {
                         "status": "unverified",
@@ -340,6 +263,9 @@ def validate_patch_in_sandbox(
                     "isolation_tier": "none",
                 }
 
+            if any(r["exit_code"] in (-1, 125, 126, 127) for r in (before_res, after_res)):
+                return {"status": "unverified", "reason": "container_or_harness_unavailable",
+                        "isolation_tier": "none"}
             results[test_path] = {
                 "harness": after_res["harness"],
                 "before_exit": before_res["exit_code"],
@@ -354,7 +280,9 @@ def validate_patch_in_sandbox(
     elif test_profiles:
         # Run configured project test profiles when patch has no standalone new test file
         for tp_id, tp in test_profiles.items():
-            after_res = run_test_profile(after_files, tp, container_bin=docker, allow_os_fallback=allow_os_fallback)
+            after_res = run_test_profile(after_files, tp, container_bin=docker)
+            if after_res.get("status") == "unverified":
+                return after_res
             isolation_tier = after_res.get("isolation_tier", isolation_tier)
             results[tp_id] = {
                 "harness": after_res.get("harness", ""),

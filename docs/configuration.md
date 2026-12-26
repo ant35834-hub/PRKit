@@ -127,3 +127,22 @@ prkit audit accept --audit latest --finding A-backend-1 --apply
 prkit audit reject --audit latest --finding A-backend-2 --reason "False positive"
 prkit audit schedule --time 02:00 --json
 ```
+
+## Session caching and long reviews
+
+Each route in profiles.toml accepts two optional settings. Place them inside the existing route table.
+
+~~~toml
+context_window = 128000
+compact_at = 0.55
+~~~
+
+These defaults trigger semantic compaction at roughly 70,400 prompt tokens. Set the window to the deployed model's actual context size. Set compact_at to zero to disable summary calls. The trigger uses reported input usage and a character estimate for new results. It cannot shrink an initial prompt that already exceeds the provider limit.
+
+An agent can request a paid summary after at least four tool turns and at most once per four further turns. This uses the review profile, approval rules and session. The summary includes facts, inspected files, candidate findings and open questions. The original prefix, explicit candidate evidence and two newest raw turns stay available. The agent can retrieve archived tool exchanges by turn using recall until the review ends. Invalid structured summaries or summaries larger than the replaced history leave the raw history in place. Summary calls count toward reported attempts, tokens and cost.
+
+Each session prefers its last successful route. An unpinned OpenRouter route requests the last downstream provider first and allows failover. Explicit provider restrictions remain in force. A pinned endpoint returning HTTP 404 enters a 30-minute cooldown. Run prkit doctor to see active warnings without a paid call. An explicit prkit provider test --route NAME --role ROLE --synthetic --approve-external probes that route even during cooldown and clears the warning upon success.
+
+## Container-only agent tests
+
+Read-only review, tool lookups and in-memory edits work without Docker. Running agent commands or validating proposed tests requires Docker or Podman and a locally available image pinned by digest under [images] or in the test profile. PRKit never pulls an image or runs agent commands in a temporary host directory. Missing prerequisites leave validation unverified. An agentic review can still propose a patch for manual testing.

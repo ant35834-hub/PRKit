@@ -145,6 +145,9 @@ def test_draft_to_ready_single_initial_round_followup_resume_and_patch_refusal(t
     with pytest.raises(RuntimeError):
         engine.run_review(enrollment, 7, request_id="initial")
     assert len(gh.posted_reviews) == 0
+    status = engine.status(enrollment, 7)
+    assert status["rounds"][0]["roles"]["security"]["error_detail"] == "RuntimeError"
+    assert "cache_hit_percent" in status["usage"]
 
     # 3. Resume completes only missing security role (does not re-run cached integration role)
     fail_security["fail"] = False
@@ -248,3 +251,31 @@ def test_poller_etag_preview_fork_blocking_and_webhook_replay(tmp_path: Path):
         signature_header=sig, payload_bytes=payload, enrollment=enrollment,
     )
     assert wh2["accepted"] is False and "replay" in wh2["reason"]
+
+
+def test_checked_batch_adjacent_edits_conflicts_and_dirty_tree(tmp_path):
+    from prkit.patches import build_patch, apply_verified_patches, sha256_bytes
+
+    source = {"restore.sh": "first\nsecond\nthird\nlast\n"}
+    head = _init_git_repo(tmp_path, source)
+
+    def patch(old, new):
+        diff, changed, _ = build_patch(source, [{"path": "restore.sh", "old": old, "new": new}])
+        return diff, {"id": new, "reviewed_sha": head, "patch_sha256": sha256_bytes(diff),
+                      "patch_files": ["restore.sh"],
+                      "patch_outputs": {"restore.sh": sha256_bytes(changed["restore.sh"].encode())}}
+
+    batch = [patch("second", "2"), patch("first", "1\nextra"), patch("last", "4")]
+    target = tmp_path / "restore.sh"
+    with pytest.raises(PatchError, match="Overlapping"):
+        apply_verified_patches(tmp_path, batch + [patch("second", "two")])
+    broken = patch("third", "3")
+    broken[1]["patch_outputs"]["restore.sh"] = "bad"
+    with pytest.raises(PatchError, match="hash mismatch"):
+        apply_verified_patches(tmp_path, batch + [broken])
+    apply_verified_patches(tmp_path, batch, dry_run=True)
+    assert target.read_text() == source["restore.sh"]
+    apply_verified_patches(tmp_path, batch)
+    assert target.read_text() == "1\nextra\n2\nthird\n4\n"
+    with pytest.raises(PatchError, match="uncommitted"):
+        apply_verified_patches(tmp_path, batch)

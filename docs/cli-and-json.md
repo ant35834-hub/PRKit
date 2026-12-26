@@ -32,3 +32,22 @@ All `prkit` commands emit deterministic JSON (or Markdown when `--format markdow
 - `prkit service run-once [--dry-run]` — Reconcile enrolled repos via outbound GitHub API polling.
 - `prkit demo` — Run the no-key local golden-path demonstration.
 - `prkit benchmark --mode offline|live [--format json|markdown] [--out FILE]` — Run the synthetic benchmark.
+
+## Reviewing and scheduling audits
+
+Run `prkit audit schedule --time 02:00 --repo-dir "C:\work\my project" --json` to generate the Windows registration command and a cron entry. Generation does not register a task. Review the generated arguments before installation. The schedule includes external model approval. On Windows, activate the intended PRKit environment before running the PowerShell snippet. It resolves the executable at registration and sets a UTC boundary. Use the cron entry on a scheduler that supports CRON_TZ. A run reviews the checkout's committed HEAD by default. The scheduler does not fetch changes.
+
+Use `prkit status --pr 12 --json` and `prkit audit list --audit latest --json` to see per-reviewer errors, token counts and cache percentages. The aggregate percentage divides all reported cache reads by all prompt tokens. Missing cache counters contribute zero. Anthropic input totals include cache reads and writes. A reported zero alone does not establish that a provider disabled caching.
+
+## Checked patch batches
+
+These illustrative IDs belong to a single review or audit. Start on a clean working branch at the reviewed commit.
+
+~~~sh
+prkit review accept --pr 12 --finding F-integration-1,F-security-2 --dry-run
+prkit review accept --pr 12 --finding F-integration-1,F-security-2 --apply
+prkit audit accept --audit latest --finding A-core-1,A-core-2 --dry-run
+prkit audit accept --audit latest --finding A-core-1,A-core-2 --apply
+~~~
+
+Group edits to the same file in a single command. Each result is verified independently against HEAD. PRKit combines disjoint line changes, checks the merged output in an isolated index, and stages it with one Git operation. Conflicts, dirty targets, stale commits and failed integrity checks stop the batch. Review the staged diff and run the relevant tests before committing.

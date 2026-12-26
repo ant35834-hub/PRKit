@@ -23,11 +23,11 @@ from prkit.errors import (
 )
 from prkit.github import GitHubClient
 from prkit.patches import apply_verified_patches, build_patch, is_safe_finding_path, sha256_bytes
-from prkit.providers import ProviderResponse, ProviderRouter
+from prkit.providers import ProviderRouter, ReviewSession, error_detail
 from prkit.redact import clean_line, scrub_markdown
 from prkit.roles import build_messages, prepare_diff, safe_lookup, select_roles
 from prkit.sandbox import validate_patch_in_sandbox
-from prkit.state import RepoScope, StateStore
+from prkit.state import cache_stats, RepoScope, StateStore
 
 REQUEST_ID_RE = re.compile(r"^(?:initial|[A-Za-z0-9_-]{4,64})$")
 VALID_SEVERITIES = frozenset({"critical", "high", "medium", "low"})
@@ -208,13 +208,7 @@ class ReviewEngine:
                 )
                 if is_agentic:
                     messages[0]["content"] += "\n\n" + AGENTIC_TOOL_CONTRACT
-                session_id = f"prkit-{enrollment.repo_id}-{pr_number}-{request_id}-{role}"
-                attempts = 0
-                total_prompt_tokens = 0
-                total_completion_tokens = 0
-                total_cost_usd: float | None = None
-                final_resp: ProviderResponse | None = None
-                agent_test_history: list[dict[str, Any]] = []
+                session_id = f"prkit-{enrollment.repo_id}-{pr_number}-{head_sha[:12]}-{request_id}-{role}"
                 profile_override = (
                     (agent_cfg.profile if agent_cfg and agent_cfg.profile else None)
                     or (manifest.review_profile if manifest and role not in self.profiles.roles else None)
@@ -231,88 +225,46 @@ class ReviewEngine:
                         images=self.profiles.images,
                         test_profiles=agent_tp,
                         sandbox_enabled=True,
-                        allow_os_fallback=True,
                     )
-                    try:
-                        final_resp, attempts, total_prompt_tokens, total_completion_tokens, total_cost_usd, agent_test_history = run_agentic_loop(
-                            router=self.router,
-                            role=role,
-                            session_id=session_id,
-                            messages=messages,
-                            session=sb_session,
-                            max_turns=agent_cfg.max_turns if agent_cfg else 8,
-                            external_approved=enrollment.external_processing_approved,
-                            profile_override=profile_override,
-                            effort_override=effort_override,
-                        )
-                    except Exception as exc:
-                        uncertain = getattr(exc, "code", "") == "provider_timeout"
-                        self.state.upsert_role_run(
-                            scope,
-                            pr_number,
-                            request_id,
-                            role,
-                            state="failed",
-                            attempts=max(1, attempts),
-                            prompt_tokens=total_prompt_tokens,
-                            completion_tokens=total_completion_tokens,
-                            cost_usd=total_cost_usd,
-                            error_category=getattr(exc, "code", type(exc).__name__),
-                            billing_uncertain=uncertain,
-                        )
-                        raise
                 else:
-                    for step in range(self.profiles.lookup_rounds + 1):
-                        attempts += 1
-                        try:
-                            resp = self.router.invoke(
-                                role,
-                                f"{session_id}-s{step}",
-                                messages,
-                                external_approved=enrollment.external_processing_approved,
-                                profile_override=profile_override,
-                                effort_override=effort_override,
-                            )
-                        except Exception as exc:
-                            uncertain = getattr(exc, "code", "") == "provider_timeout"
-                            self.state.upsert_role_run(
-                                scope,
-                                pr_number,
-                                request_id,
-                                role,
-                                state="failed",
-                                attempts=attempts,
-                                prompt_tokens=total_prompt_tokens,
-                                completion_tokens=total_completion_tokens,
-                                cost_usd=total_cost_usd,
-                                error_category=getattr(exc, "code", type(exc).__name__),
-                                billing_uncertain=uncertain,
-                            )
-                            raise
-
-                        total_prompt_tokens += resp.prompt_tokens
-                        total_completion_tokens += resp.completion_tokens
-                        if resp.cost_usd is not None:
-                            total_cost_usd = (total_cost_usd or 0.0) + resp.cost_usd
-
-                        parsed = resp.parsed
-                        if step < self.profiles.lookup_rounds and isinstance(parsed.get("lookups"), list):
-                            retrieved = safe_lookup(
-                                source_lines,
-                                parsed["lookups"],
-                                max_queries=self.profiles.max_lookups,
-                                window_lines=self.profiles.lookup_lines,
-                                max_chars=self.profiles.lookup_max_chars,
-                            )
-                            messages.append({"role": "assistant", "content": json.dumps(parsed)})
-                            messages.append({
-                                "role": "user",
-                                "content": f"Read-only lookup results. Return final JSON now.\n{retrieved}",
-                            })
-                            continue
-                        final_resp = resp
-                        break
-
+                    sb_session = None
+                usage = ReviewSession()
+                try:
+                    final_resp, attempts, total_prompt_tokens, total_completion_tokens, total_cost_usd, agent_test_history = run_agentic_loop(
+                        router=self.router,
+                        role=role,
+                        session_id=session_id,
+                        messages=messages,
+                        session=sb_session,
+                        usage=usage,
+                        lookup=lambda queries: safe_lookup(
+                            source_lines, queries, max_queries=self.profiles.max_lookups,
+                            window_lines=self.profiles.lookup_lines, max_chars=self.profiles.lookup_max_chars,
+                        ),
+                        max_turns=agent_cfg.max_turns if is_agentic else self.profiles.lookup_rounds,
+                        external_approved=enrollment.external_processing_approved,
+                        profile_override=profile_override,
+                        effort_override=effort_override,
+                    )
+                except Exception as exc:
+                    uncertain = getattr(exc, "code", "") == "provider_timeout"
+                    self.state.upsert_role_run(
+                        scope,
+                        pr_number,
+                        request_id,
+                        role,
+                        state="failed",
+                        attempts=usage.attempts,
+                        prompt_tokens=usage.prompt,
+                        cached_prompt_tokens=usage.cached,
+                        cache_creation_input_tokens=usage.created,
+                        completion_tokens=usage.completion,
+                        cost_usd=usage.cost,
+                        error_detail=error_detail(exc),
+                        error_category=getattr(exc, "code", type(exc).__name__),
+                        billing_uncertain=uncertain,
+                    )
+                    raise
                 if final_resp is None or not isinstance(final_resp.parsed.get("findings"), list):
                     self.state.upsert_role_run(
                         scope,
@@ -322,9 +274,12 @@ class ReviewEngine:
                         state="failed",
                         attempts=attempts,
                         prompt_tokens=total_prompt_tokens,
+                        cached_prompt_tokens=usage.cached,
+                        cache_creation_input_tokens=usage.created,
                         completion_tokens=total_completion_tokens,
                         cost_usd=total_cost_usd,
                         error_category="incomplete_response",
+                        error_detail="No findings list after final synthesis",
                     )
                     raise ConfigError(f"Role {role!r} did not return a valid findings list")
 
@@ -394,7 +349,6 @@ class ReviewEngine:
                                 self.profiles.images,
                                 enabled=enrollment.sandbox_enabled,
                                 test_profiles=(manifest.test_profiles if manifest else None),
-                                allow_os_fallback=is_agentic,
                             )
                             if agent_test_history:
                                 val["agent_test_runs"] = agent_test_history
@@ -418,6 +372,8 @@ class ReviewEngine:
                     model=final_resp.model,
                     generation_id=final_resp.generation_id,
                     prompt_tokens=total_prompt_tokens,
+                    cached_prompt_tokens=usage.cached,
+                    cache_creation_input_tokens=usage.created,
                     completion_tokens=total_completion_tokens,
                     cost_usd=total_cost_usd,
                     diagnosis=diagnosis,
@@ -526,6 +482,10 @@ class ReviewEngine:
                     "state": r["state"],
                     "route": r["route_label"],
                     "attempts": r["attempts"],
+                    **cache_stats(r),
+                    "cache_creation_input_tokens": r["cache_creation_input_tokens"],
+                    "error_category": r["error_category"],
+                    "error_detail": r["error_detail"],
                     "prompt_tokens": r["prompt_tokens"],
                     "completion_tokens": r["completion_tokens"],
                     "cost_usd": r["cost_usd"],
@@ -552,6 +512,9 @@ class ReviewEngine:
             "rounds": [
                 {
                     "round": r["request_id"],
+                    "roles": {role["role"]: {**cache_stats(role), "prompt_tokens": role["prompt_tokens"],
+                                              "error_category": role["error_category"], "error_detail": role["error_detail"]}
+                              for role in self.state.list_role_runs(scope, pr_number, r["request_id"])},
                     "state": r["state"],
                     "reviewed_sha": r["head_sha"],
                     "error": r["error_code"],

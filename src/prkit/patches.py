@@ -144,6 +144,13 @@ def build_patch(
         if not test_id and NEW_TEST_RE.search(path):
             test_id = Path(path).stem
 
+    diff_bytes = _render_diff(source, changed)
+    if max_patch_bytes is not None and len(diff_bytes) > max_patch_bytes:
+        raise PatchError("Generated patch exceeds maximum size limit")
+    return diff_bytes, changed, test_id
+
+
+def _render_diff(source: dict[str, str], changed: dict[str, str]) -> bytes:
     diff_parts: list[str] = []
     for path, after in sorted(changed.items()):
         before = source.get(path, "").replace("\r\n", "\n")
@@ -162,10 +169,7 @@ def build_patch(
                 raise PatchError("Generated diff context contains sensitive material")
             diff_parts.append(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n")
 
-    diff_bytes = "".join(diff_parts).encode("utf-8")
-    if max_patch_bytes is not None and len(diff_bytes) > max_patch_bytes:
-        raise PatchError("Generated patch exceeds maximum size limit")
-    return diff_bytes, changed, test_id
+    return "".join(diff_parts).encode("utf-8")
 
 
 def _run_git(repo_dir: Path, *args: str, data: bytes | None = None, env: dict[str, str] | None = None) -> bytes:
@@ -182,6 +186,48 @@ def _run_git(repo_dir: Path, *args: str, data: bytes | None = None, env: dict[st
         err = proc.stderr.decode("utf-8", "replace").strip()
         raise PatchError(f"git {' '.join(args[:2])} failed: {err[:300]}")
     return proc.stdout
+
+
+def _combine_batch(repo: Path, head: str, batch: list[tuple[bytes, dict[str, Any]]],
+                   env: dict[str, str]) -> tuple[bytes, dict[str, str]]:
+    """Verify each independent result, then merge changed lines in HEAD coordinates."""
+    source: dict[str, str] = {}
+    changes: dict[str, list[tuple[int, int, list[str]]]] = {}
+    changed: dict[str, str] = {}
+    for diff, finding in batch:
+        _run_git(repo, "read-tree", head, env=env)
+        _run_git(repo, "apply", "--cached", "--whitespace=nowarn", "-", data=diff, env=env)
+        paths = set(_run_git(repo, "diff", "--cached", "--name-only", "-z", head, env=env)
+                    .decode().rstrip("\0").split("\0"))
+        if paths != set(finding["patch_files"]):
+            raise PatchError("Individual patch file set does not match manifest")
+        for path in paths:
+            blob = _run_git(repo, "show", f":{path}", env=env)
+            if sha256_bytes(blob) != finding.get("patch_outputs", {}).get(path):
+                raise PatchError(f"Verified output hash mismatch for {path}")
+            if not _run_git(repo, "ls-tree", head, "--", path, env=env):
+                if path in changed:
+                    raise PatchError(f"Conflicting file creation: {path}")
+                changed[path] = blob.decode()
+                continue
+            if path not in source:
+                source[path] = _run_git(repo, "show", f"{head}:{path}", env=env).decode()
+            before = source[path].splitlines(True)
+            after = blob.decode().splitlines(True)
+            edits = changes.setdefault(path, [])
+            for tag, start, stop, left, right in difflib.SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
+                if tag == "equal":
+                    continue
+                if any(start == a or (start < b and a < stop) for a, b, _ in edits):
+                    raise PatchError(f"Overlapping changes in {path}")
+                edits.append((start, stop, after[left:right]))
+
+    for path, edits in changes.items():
+        lines = source[path].splitlines(True)
+        for start, stop, replacement in sorted(edits, reverse=True):
+            lines[start:stop] = replacement
+        changed[path] = "".join(lines)
+    return _render_diff(source, changed), {p: sha256_bytes(text.encode()) for p, text in changed.items()}
 
 
 def apply_verified_patches(
@@ -203,6 +249,7 @@ def apply_verified_patches(
     head_sha = _run_git(repo_dir, "rev-parse", "HEAD").decode("utf-8").strip()
     touched_paths: set[str] = set()
     combined_diff = b""
+    shared = False
 
     for diff_bytes, finding in patches_batch:
         reviewed_sha = finding.get("reviewed_sha", "")
@@ -219,7 +266,7 @@ def apply_verified_patches(
         if any(not is_safe_patch_path(p) for p in files):
             raise PatchError(f"Finding {finding['id']} touches a disallowed path")
         if touched_paths.intersection(files):
-            raise PatchError(f"Overlapping patch files detected across batch for {finding['id']}")
+            shared = True
         for rel in files:
             full = repo_dir / rel
             if full.is_symlink():
@@ -234,17 +281,20 @@ def apply_verified_patches(
     # Isolated index dry-run validation before touching the user's working tree.
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "prkit-check.index"))
+        outputs = {p: digest for _, f in patches_batch for p, digest in (f.get("patch_outputs") or {}).items()}
+        if shared:
+            combined_diff, outputs = _combine_batch(repo_dir, head_sha, patches_batch, env)
         _run_git(repo_dir, "read-tree", head_sha, env=env)
+        _run_git(repo_dir, "apply", "--cached", "--check", "-", data=combined_diff, env=env)
         _run_git(repo_dir, "apply", "--cached", "--whitespace=nowarn", "-", data=combined_diff, env=env)
         raw_names = _run_git(repo_dir, "diff", "--cached", "--name-only", "-z", head_sha, env=env).decode("utf-8")
         actual_paths = {p for p in raw_names.split("\0") if p}
         if actual_paths != touched_paths:
             raise PatchError("Applied file set does not match finding manifest")
-        for _, finding in patches_batch:
-            for path, expected_hash in (finding.get("patch_outputs") or {}).items():
-                actual_blob = _run_git(repo_dir, "show", f":{path}", env=env)
-                if sha256_bytes(actual_blob) != expected_hash:
-                    raise PatchError(f"Verified output hash mismatch for {path}")
+        for path, expected_hash in outputs.items():
+            actual_blob = _run_git(repo_dir, "show", f":{path}", env=env)
+            if sha256_bytes(actual_blob) != expected_hash:
+                raise PatchError(f"Verified output hash mismatch for {path}")
 
     if _run_git(repo_dir, "rev-parse", "HEAD").decode("utf-8").strip() != head_sha:
         raise PatchError("Repository HEAD changed during patch verification")

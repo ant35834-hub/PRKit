@@ -3,9 +3,7 @@
 Security & least-privilege properties:
 - The real repository on disk is NEVER modified; all `write_file` / `apply_edit` tool calls
   mutate only an ephemeral in-memory copy of the pinned snapshot.
-- `run_test` executes inside a disposable `--network=none` container (Docker/Podman) when
-  available, or an ephemeral temp workspace with stripped environment variables when OS-level
-  sandbox fallback is enabled — never against the user's real working tree or host secrets.
+- Test execution requires a pinned image and Docker or Podman. No host execution.
 - Agents can write new tests and run any test file, test profile, or test command inside the
   isolated sandbox, inspect real redacted stdout/stderr, iterate on fixes, and emit verified
   findings with exact patches.
@@ -14,18 +12,18 @@ from __future__ import annotations
 
 import json
 import shlex
+import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from prkit.config import AgentConfig, ProfilesConfig, TestProfileConfig
+from prkit.config import TestProfileConfig
 from prkit.patches import is_safe_finding_path
-from prkit.providers import ProviderResponse, ProviderRouter
+from prkit.providers import ProviderResponse, ProviderRouter, ReviewSession
 from prkit.redact import clean_line, is_private_path, redact_text
 from prkit.roles import _match_glob
 from prkit.sandbox import (
     find_docker_binary,
     run_command_in_container,
-    run_command_in_temp_workspace,
     run_test_profile,
 )
 
@@ -44,6 +42,10 @@ AGENTIC_TOOL_CONTRACT = (
     '  {"tool": "run_test", "command": ["pytest", "tests/test_new.py"]},\n'
     '  {"tool": "reset_workspace"}\n'
     "]}\n"
+    "Follow next_start_line with start_line, next_offset with offset, and next_column with column. "
+    "Use recall with turn and optional offset for archived evidence. Include candidate_findings "
+    "with supporting evidence on intermediate turns. "
+    "If container execution is unavailable, continue static review and mark tests unverified. "
     "Use write_file/apply_edit/run_test to write regression tests, verify fixes fail before and pass after, "
     "and inspect real test output before submitting. "
     "When finished, return strict JSON with your final findings (and no tool_calls)."
@@ -60,7 +62,6 @@ class AgenticSandboxSession:
         images: dict[str, str],
         test_profiles: dict[str, TestProfileConfig] | None = None,
         sandbox_enabled: bool = True,
-        allow_os_fallback: bool = True,
         docker_bin: str | None = None,
     ) -> None:
         self.base_snapshot = dict(snapshot)
@@ -68,12 +69,27 @@ class AgenticSandboxSession:
         self.images = images
         self.test_profiles = test_profiles or {}
         self.sandbox_enabled = sandbox_enabled
-        self.allow_os_fallback = allow_os_fallback
         self.docker_bin = docker_bin
+        self.turn = 1
+        self.reads: dict[tuple[str, int, int, int], int] = {}
+        self.archive: dict[int, str] = {}
         self.test_history: list[dict[str, Any]] = []
 
     def execute_tool_call(self, call: dict[str, Any]) -> dict[str, Any]:
         tool = str(call.get("tool", "")).strip()
+        for field in ("start_line", "end_line", "offset", "column", "turn"):
+            value = call.get(field)
+            if value is not None and not (type(value) is int or
+                                          isinstance(value, str) and value.isdecimal() and len(value) <= 18):
+                return {"ok": False, "tool": tool, "error": f"Invalid {field}"}
+        if tool == "recall":
+            turn = int(call.get("turn") or 0)
+            if turn not in self.archive:
+                return {"ok": False, "error": "Unknown archived turn"}
+            offset = max(0, int(call.get("offset") or 0))
+            raw = self.archive[turn]
+            return {"ok": True, "turn": turn, "content": raw[offset:offset + 16000],
+                    "next_offset": offset + 16000 if len(raw) > offset + 16000 else None}
         if tool == "read_file":
             return self._tool_read_file(call)
         if tool == "list_dir":
@@ -87,8 +103,13 @@ class AgenticSandboxSession:
         if tool == "apply_edit":
             return self._tool_apply_edit(call)
         if tool == "run_test":
-            return self._tool_run_test(call)
+            try:
+                return self._tool_run_test(call)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                return {"tool": "run_test", "ok": False, "isolation_tier": "none",
+                        "error": f"Container unavailable: {type(exc).__name__}"}
         if tool == "reset_workspace":
+            self.reads.clear()
             self.workspace = dict(self.base_snapshot)
             return {"ok": True, "tool": "reset_workspace"}
         return {"ok": False, "tool": tool, "error": f"Unknown tool: {tool!r}"}
@@ -101,16 +122,29 @@ class AgenticSandboxSession:
         start = max(1, int(call.get("start_line", 1) or 1))
         end_raw = call.get("end_line")
         end = len(lines) if end_raw is None else min(len(lines), int(end_raw))
-        numbered = [f"{i}: {clean_line(lines[i - 1])}" for i in range(start, end + 1)]
-        return {
-            "ok": True,
-            "tool": "read_file",
-            "path": path,
-            "total_lines": len(lines),
-            "start_line": start,
-            "end_line": end,
-            "lines": numbered,
-        }
+        column = max(0, int(call.get("column") or 0))
+        key = (path, start, end, column)
+        page: dict[str, Any] = {"ok": True, "tool": "read_file", "path": path,
+                                "total_lines": len(lines), "start_line": start}
+        numbered = []
+        budget = 16000
+        for i in range(start, end + 1):
+            text = clean_line(lines[i - 1])[column:]
+            if numbered and (len(text) + 16 > budget or len(numbered) >= 200):
+                page["next_start_line"] = i
+                break
+            numbered.append(f"{i}: {text[:budget]}")
+            if len(text) > budget:
+                page.update(next_start_line=i, next_column=column + budget)
+                break
+            column = 0
+            budget -= len(text) + 16
+        page["end_line"] = start + len(numbered) - 1
+        if key in self.reads:
+            return {**page, "deduplicated": True,
+                    "note": f"Already returned in turn {self.reads[key]}; reuse prior content."}
+        self.reads[key] = self.turn
+        return {**page, "lines": numbered}
 
     def _tool_list_dir(self, call: dict[str, Any]) -> dict[str, Any]:
         prefix = str(call.get("path", "")).replace("\\", "/").strip("/")
@@ -135,10 +169,24 @@ class AgenticSandboxSession:
             return {"ok": False, "tool": "search", "error": "Missing query"}
         low = query.lower()
         hits: list[dict[str, Any]] = []
+        offset = max(0, int(call.get("offset") or 0))
+        seen = 0
+        size = 0
         for fname in sorted(self.workspace):
             for idx, line in enumerate(self.workspace[fname].splitlines(), 1):
                 if low in line.lower():
-                    hits.append({"path": fname, "line": idx, "text": clean_line(line)})
+                    if seen < offset:
+                        seen += 1
+                        continue
+                    if len(hits) >= 100 or size >= 16000:
+                        return {"ok": True, "tool": "search", "query": query, "hits": hits,
+                                "count": len(hits), "next_offset": offset + len(hits)}
+                    text = clean_line(line)
+                    hit = {"path": fname, "line": idx, "text": text[:1000]}
+                    if len(text) > 1000:
+                        hit.update(next_start_line=idx, next_column=1000)
+                    hits.append(hit)
+                    size += len(fname) + len(hit["text"])
         return {"ok": True, "tool": "search", "query": query, "count": len(hits), "hits": hits}
 
     def _tool_write_file(self, call: dict[str, Any]) -> dict[str, Any]:
@@ -148,6 +196,7 @@ class AgenticSandboxSession:
             return {"ok": False, "tool": "write_file", "path": path, "error": "Disallowed path"}
         if not isinstance(content, str) or "\0" in content:
             return {"ok": False, "tool": "write_file", "path": path, "error": "Invalid content"}
+        self.reads.clear()
         self.workspace[path] = content.replace("\r\n", "\n")
         return {"ok": True, "tool": "write_file", "path": path, "bytes": len(self.workspace[path].encode("utf-8"))}
 
@@ -162,6 +211,7 @@ class AgenticSandboxSession:
         current = self.workspace.get(path, "").replace("\r\n", "\n")
         old_n = old.replace("\r\n", "\n")
         new_n = new.replace("\r\n", "\n")
+        self.reads.clear()
         if not old_n:
             self.workspace[path] = new_n
             return {"ok": True, "tool": "apply_edit", "path": path, "created": path not in self.base_snapshot}
@@ -192,7 +242,6 @@ class AgenticSandboxSession:
                 self.workspace,
                 tp,
                 container_bin=self.docker_bin,
-                allow_os_fallback=self.allow_os_fallback,
             )
             self.test_history.append(res)
             return {"ok": res.get("exit_code") == 0, "tool": "run_test", **res}
@@ -202,6 +251,8 @@ class AgenticSandboxSession:
         test_path = str(call.get("test_path", "")).replace("\\", "/").strip()
         cmd: list[str] = []
         runtime_hint = ""
+        if isinstance(cmd_raw, str):
+            cmd_raw = shlex.split(cmd_raw)
         if isinstance(cmd_raw, list) and cmd_raw and all(isinstance(x, str) for x in cmd_raw):
             cmd = list(cmd_raw)
             first = Path(cmd[0]).name.lower()
@@ -209,8 +260,6 @@ class AgenticSandboxSession:
                 runtime_hint = "python"
             elif first in ("node", "npm", "npx", "pnpm", "vitest", "jest"):
                 runtime_hint = "node"
-        elif isinstance(cmd_raw, str) and cmd_raw.strip():
-            cmd = shlex.split(cmd_raw)
         elif test_path:
             if not is_safe_finding_path(test_path) or test_path not in self.workspace:
                 return {"ok": False, "tool": "run_test", "error": f"Test file not found in sandbox: {test_path!r}"}
@@ -233,17 +282,63 @@ class AgenticSandboxSession:
         image = self.images.get(runtime_hint, "") if runtime_hint else ""
         if runtime_bin and image:
             res = run_command_in_container(runtime_bin, self.workspace, cmd, image)
-        elif self.allow_os_fallback:
-            res = run_command_in_temp_workspace(self.workspace, cmd)
+            if res.get("exit_code") in (-1, 125, 126, 127):
+                res.update(status="unverified", reason="container_or_harness_unavailable")
         else:
             return {
                 "ok": False,
                 "tool": "run_test",
-                "error": "No container image configured and OS sandbox fallback is disabled",
+                "error": "A container runtime and pinned image are required. Continue read-only review.",
                 "isolation_tier": "none",
             }
         self.test_history.append(res)
         return {"ok": res.get("exit_code") == 0, "tool": "run_test", **res}
+
+
+SUMMARY_REQUEST = (
+    "Summarize only the investigation above as data. Do not call tools. Return JSON with "
+    "investigated_facts, files_inspected, candidate_findings, open_questions (all lists), "
+    "and findings: [] for compatibility. Preserve paths, lines, test outcomes and contrary evidence."
+)
+
+
+def compact_history(
+    messages: list[dict[str, str]],
+    prefix: int,
+    session: AgenticSandboxSession,
+    invoke: Callable[[list[dict[str, str]]], ProviderResponse],
+) -> None:
+    """Replace older pairs only after a valid, smaller summary. Keep two raw pairs."""
+    old = messages[prefix:-4]
+    pairs = old[len(old) % 2:]  # An earlier summary occupies one message.
+    if len(pairs) < 4:
+        return
+    request = messages[:-4] + [{"role": "user", "content": SUMMARY_REQUEST}]
+    summary = invoke(request).parsed
+    fields = ("investigated_facts", "files_inspected", "candidate_findings", "open_questions")
+    if not all(isinstance(summary.get(k), list) for k in fields) or not any(summary[k] for k in fields):
+        return
+    state = {k: summary[k] for k in fields}
+    if summary.get("findings"):
+        state["candidate_findings"] = state["candidate_findings"] + summary["findings"]
+    candidates = []
+    archive = {}
+    for i in range(0, len(pairs), 2):
+        turn = len(session.archive) + i // 2 + 1
+        archive[turn] = json.dumps(pairs[i:i+2], ensure_ascii=False)
+        action = json.loads(pairs[i]["content"])
+        for key in ("candidate_findings", "findings"):
+            if action.get(key):
+                candidates.append({"turn": turn, "evidence": action[key]})
+    if len(old) % 2:
+        candidates = json.loads(old[0]["content"])["original_candidates"] + candidates
+    state["original_candidates"] = candidates
+    state["recall"] = f"Archived turns 1 through {len(session.archive) + len(archive)} available via recall."
+    content = json.dumps(state, ensure_ascii=False, sort_keys=True)
+    if len(content) < sum(len(m["content"]) for m in old):
+        session.archive.update(archive)
+        session.reads.clear()
+        messages[prefix:-4] = [{"role": "user", "content": content}]
 
 
 def run_agentic_loop(
@@ -252,119 +347,71 @@ def run_agentic_loop(
     role: str,
     session_id: str,
     messages: list[dict[str, str]],
-    session: AgenticSandboxSession,
+    session: AgenticSandboxSession | None,
+    usage: ReviewSession | None = None,
+    lookup: Callable[[list], str] | None = None,
     max_turns: int = 8,
     external_approved: bool = False,
     profile_override: str | None = None,
     effort_override: str | None = None,
 ) -> tuple[ProviderResponse | None, int, int, int, float | None, list[dict[str, Any]]]:
-    """Execute a multi-turn tool-calling loop until the model emits final findings or max_turns is hit.
+    """Share countdown, provider affinity, accounting and synthesis across both review modes."""
+    usage = usage or ReviewSession()
+    prefix = len(messages)
 
-    Returns (final_resp, attempts, total_prompt_tokens, total_completion_tokens, total_cost_usd, test_history).
-    """
-    attempts = 0
-    total_pt = 0
-    total_ct = 0
-    total_cost: float | None = None
-    final_resp: ProviderResponse | None = None
+    def invoke(history: list[dict[str, str]]) -> ProviderResponse:
+        usage.attempts += 1
+        response = router.invoke(role, session_id, history, session=usage,
+                                 external_approved=external_approved, profile_override=profile_override,
+                                 effort_override=effort_override)
+        usage.record(response)
+        return response
 
+    final = 'Do NOT emit tool_calls or lookups. Return ONLY JSON {"diagnosis":"...", "findings":[...]} (use [] if none).'
+    last_epoch = 0
     for step in range(max_turns + 1):
-        attempts += 1
-        resp = router.invoke(
-            role,
-            f"{session_id}-t{step}",
-            messages,
-            external_approved=external_approved,
-            profile_override=profile_override,
-            effort_override=effort_override,
-        )
-        total_pt += resp.prompt_tokens
-        total_ct += resp.completion_tokens
-        if resp.cost_usd is not None:
-            total_cost = (total_cost or 0.0) + resp.cost_usd
-
+        resp = invoke(messages)
         parsed = resp.parsed
-        tool_calls = parsed.get("tool_calls") or parsed.get("actions")
-        if step < max_turns and isinstance(tool_calls, list) and tool_calls:
-            results = [
-                session.execute_tool_call(tc) if isinstance(tc, dict) else {"ok": False, "error": "Invalid tool call"}
-                for tc in tool_calls
-            ]
-            remaining = max_turns - step - 1
-            if remaining > 0:
-                tail = f"\nRemaining tool-call turns: {remaining}. Continue calling tools or return final JSON findings now."
-            else:
-                tail = (
-                    '\nThis is your FINAL turn (0 tool-call turns remaining). '
-                    'Do NOT emit tool_calls or lookups. Return ONLY the final JSON object '
-                    '{"diagnosis": "...", "findings": [...]} based on evidence gathered so far (use [] if none).'
-                )
-            messages.append({"role": "assistant", "content": json.dumps(parsed, ensure_ascii=False)})
-            messages.append({
-                "role": "user",
-                "content": (
-                    "Sandbox tool results:\n"
-                    + redact_text(json.dumps(results, ensure_ascii=False))
-                    + tail
-                ),
-            })
-            continue
-        if step < max_turns and isinstance(parsed.get("lookups"), list):
-            # Also support legacy lookups seamlessly inside agentic mode
-            results = []
-            for q in parsed["lookups"]:
-                if not isinstance(q, dict):
-                    continue
-                if "file" in q:
-                    results.append(session.execute_tool_call({"tool": "read_file", "path": q["file"], "start_line": q.get("line", 1)}))
-                elif "search" in q:
-                    results.append(session.execute_tool_call({"tool": "search", "query": q["search"]}))
-                elif "glob" in q:
-                    results.append(session.execute_tool_call({"tool": "glob", "pattern": q["glob"]}))
-                elif "list_dir" in q:
-                    results.append(session.execute_tool_call({"tool": "list_dir", "path": q["list_dir"]}))
-            remaining = max_turns - step - 1
-            if remaining > 0:
-                tail = f"\nRemaining tool-call turns: {remaining}. Continue calling tools or return final JSON findings now."
-            else:
-                tail = (
-                    '\nThis is your FINAL turn (0 tool-call turns remaining). '
-                    'Do NOT emit tool_calls or lookups. Return ONLY the final JSON object '
-                    '{"diagnosis": "...", "findings": [...]} based on evidence gathered so far (use [] if none).'
-                )
-            messages.append({"role": "assistant", "content": json.dumps(parsed, ensure_ascii=False)})
-            messages.append({
-                "role": "user",
-                "content": "Read-only lookup results:\n" + redact_text(json.dumps(results, ensure_ascii=False)) + tail,
-            })
-            continue
+        calls = parsed.get("tool_calls") or parsed.get("actions")
+        queries = parsed.get("lookups")
+        if not isinstance(calls, list):
+            calls = []
+        if not isinstance(queries, list):
+            queries = []
+        if step == max_turns or not ((session and calls) or queries):
+            break
+        remaining = max_turns - step - 1
+        if session:
+            session.turn = step + 1
+            if not calls:
+                calls = []
+                for q in queries:
+                    if not isinstance(q, dict):
+                        continue
+                    for key, tool, arg in (("file", "read_file", "path"), ("search", "search", "query"),
+                                           ("glob", "glob", "pattern"), ("list_dir", "list_dir", "path")):
+                        if key in q:
+                            calls.append({"tool": tool, arg: q[key], "start_line": q.get("line", 1)})
+                            break
+            results = [session.execute_tool_call(tc) if isinstance(tc, dict) else {"error": "Invalid tool call"}
+                       for tc in calls]
+            content = "Sandbox tool results:\n" + redact_text(json.dumps(results, ensure_ascii=False))
+            tail = f"Remaining tool-call turns: {remaining}." if remaining else "FINAL turn (0 tool-call turns remaining)."
+        else:
+            assert lookup is not None
+            content = "Read-only lookup results:\n" + lookup(queries)
+            tail = f"Remaining lookup rounds: {remaining}."
+        tail += " Continue or return final findings." if remaining else " " + final
+        messages.extend([{"role": "assistant", "content": json.dumps(parsed, ensure_ascii=False, sort_keys=True)},
+                         {"role": "user", "content": f"{content}\n{tail}"}])
+        if session and remaining and resp.compact_after and step + 1 - last_epoch >= 4:
+            estimate = max(resp.prompt_tokens + len(content) // 4, sum(len(m["content"]) for m in messages) // 4)
+            if estimate >= resp.compact_after:
+                compact_history(messages, prefix, session, invoke)
+                last_epoch = step + 1
 
-        final_resp = resp
-        break
-
-    if final_resp is not None and not isinstance(final_resp.parsed.get("findings"), list):
-        messages.append({"role": "assistant", "content": json.dumps(final_resp.parsed, ensure_ascii=False)})
-        messages.append({
-            "role": "user",
-            "content": (
-                'Tool budget exhausted. No more tool_calls or lookups are permitted. '
-                'Return ONLY the final JSON object {"diagnosis": "...", "findings": [...]} '
-                'now based on the evidence already gathered.'
-            ),
-        })
-        attempts += 1
-        synth_resp = router.invoke(
-            role,
-            f"{session_id}-final",
-            messages,
-            external_approved=external_approved,
-            profile_override=profile_override,
-            effort_override=effort_override,
-        )
-        total_pt += synth_resp.prompt_tokens
-        total_ct += synth_resp.completion_tokens
-        if synth_resp.cost_usd is not None:
-            total_cost = (total_cost or 0.0) + synth_resp.cost_usd
-        final_resp = synth_resp
-
-    return final_resp, attempts, total_pt, total_ct, total_cost, session.test_history
+    if not isinstance(resp.parsed.get("findings"), list):
+        messages.extend([{"role": "assistant", "content": json.dumps(resp.parsed, ensure_ascii=False)},
+                         {"role": "user", "content": "Tool budget exhausted. " + final}])
+        resp = invoke(messages)
+    return resp, usage.attempts, usage.prompt, usage.completion, usage.cost, session.test_history if session else []
