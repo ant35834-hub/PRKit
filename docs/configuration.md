@@ -130,14 +130,13 @@ prkit audit schedule --time 02:00 --json
 
 ## Session caching and long reviews
 
-Each route in profiles.toml accepts two optional settings. Place them inside the existing route table.
+Leave `context_window` unset for automatic discovery. After a successful call PRKit reads the limit from the response or queries model metadata on the same provider. OpenRouter uses the pinned endpoint tag or serving provider before consulting the model catalog. Other adapters read Anthropic and Gemini model details, OpenCode Go limits, OpenAI model details, and compatible model catalogs. Local servers can also expose active limits via Ollama, LM Studio or llama.cpp.
 
-~~~toml
-context_window = 128000
-compact_at = 0.55
-~~~
+PRKit caches resolved limits per router, route, model and serving provider for 15 minutes. If no positive input limit is available, PRKit assumes **1,000,000 tokens** and retries discovery after 60 seconds. This assumption may exceed the real window of a smaller model. To override discovery, set `context_window` to a positive integer in that route. Remove any old explicit 128000 setting to use discovery.
 
-These defaults trigger semantic compaction at roughly 70,400 prompt tokens. Set the window to the deployed model's actual context size. Set compact_at to zero to disable summary calls. The trigger uses reported input usage and a character estimate for new results. It cannot shrink an initial prompt that already exceeds the provider limit.
+The default `compact_at = 0.55` triggers at 576,716 tokens for a 1,048,576-token endpoint and 550,000 tokens for the fallback. Set it to zero to disable summary calls. This threshold controls input history, independently of the output and reasoning budget. Compaction cannot shrink an oversized initial prompt.
+
+The explicit synthetic provider test reports `context_window`, `context_source` (configured, response, metadata or fallback) and `compact_after`. Metadata requests contain no prompts. The synthetic inference itself may be billable.
 
 An agent can request a paid summary after at least four tool turns and at most once per four further turns. This uses the review profile, approval rules and session. The summary includes facts, inspected files, candidate findings and open questions. The original prefix, explicit candidate evidence and two newest raw turns stay available. The agent can retrieve archived tool exchanges by turn using recall until the review ends. Invalid structured summaries or summaries larger than the replaced history leave the raw history in place. Summary calls count toward reported attempts, tokens and cost.
 

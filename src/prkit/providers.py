@@ -11,6 +11,7 @@ Supported adapters:
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import re
 import time
@@ -21,6 +22,7 @@ from typing import Any, Callable
 
 from prkit import __version__
 from prkit.config import ProfilesConfig, RouteConfig
+from prkit.context_window import FALLBACK_WINDOW, MetadataGet, WindowResolver, reported_window
 from prkit.errors import (
     ConfigError,
     PolicyError,
@@ -64,6 +66,8 @@ class ProviderResponse:
     duration_s: float = 0.0
     cached_prompt_tokens: int = 0
     cache_creation_input_tokens: int = 0
+    context_window: int = FALLBACK_WINDOW
+    context_source: str = "fallback"
     compact_after: int = 0
     raw_usage: dict[str, Any] = field(default_factory=dict)
 
@@ -178,6 +182,19 @@ def _estimate_cost(route: RouteConfig, prompt_tokens: int, completion_tokens: in
             + (completion_tokens / 1_000_000.0) * route.output_cost_per_mtok
         )
     return None
+
+
+def _http_get_metadata(url: str, headers: dict[str, str], timeout: int) -> dict[str, Any]:
+    allowed = {"authorization", "x-api-key", "anthropic-version", "x-goog-api-key", "user-agent"}
+    safe_headers = {k: v for k, v in headers.items() if k.lower() in allowed}
+    safe_headers.setdefault("User-Agent", f"PRKit/{__version__}")
+    request = urllib.request.Request(url, headers=safe_headers)
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            return json.loads(response.read(8 * 1024 * 1024))
+    except (http.client.HTTPException, urllib.error.URLError, RecursionError):
+        return {}
 
 
 def _http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: int) -> dict[str, Any]:
@@ -451,6 +468,7 @@ def parse_provider_payload(
     if not isinstance(parsed, dict) or not has_valid_action:
         raise ProviderResponseFormatError("Model JSON missing required 'findings', 'lookups', or 'tool_calls' list")
 
+    window = route.context_window or reported_window(result) or FALLBACK_WINDOW
     return ProviderResponse(
         route_label=f"{route.name}/{reported_model or route.model}",
         adapter=adapter,
@@ -464,7 +482,9 @@ def parse_provider_payload(
         duration_s=duration_s,
         cached_prompt_tokens=cached,
         cache_creation_input_tokens=created,
-        compact_after=int(route.context_window * route.compact_at),
+        context_window=window,
+        context_source="configured" if route.context_window else "response" if reported_window(result) else "fallback",
+        compact_after=int(window * route.compact_at),
         raw_usage=usage if isinstance(usage, dict) else {},
     )
 
@@ -483,12 +503,15 @@ class ProviderRouter:
         state: StateStore | None = None,
         http_post: Callable[[str, dict[str, Any], dict[str, str], int], dict[str, Any]] | None = None,
         mock_handler: MockHandler | None = None,
+        http_get: MetadataGet | None = None,
     ) -> None:
         self.cfg = cfg
         self.secrets = secrets or SecretStore()
         self.state = state
         self.http_post = http_post or _http_post_json
         self.mock_handler = mock_handler
+        # Injected inference transports stay offline unless they also supply a metadata transport.
+        self.windows = WindowResolver(http_get or (_http_get_metadata if http_post is None else None))
 
     def _is_external(self, route: RouteConfig) -> bool:
         return route.adapter not in ("mock", "local")
@@ -538,7 +561,9 @@ class ProviderRouter:
                     return ProviderResponse(
                         route_label=f"{route.name}/{route.model}",
                         adapter="mock",
-                        compact_after=int(route.context_window * route.compact_at),
+                        context_window=route.context_window or FALLBACK_WINDOW,
+                        context_source="configured" if route.context_window else "fallback",
+                        compact_after=int((route.context_window or FALLBACK_WINDOW) * route.compact_at),
                         provider="mock",
                         model=route.model,
                         parsed=parsed,
@@ -569,6 +594,9 @@ class ProviderRouter:
                     try:
                         raw_resp = self.http_post(url, payload, headers, self.cfg.timeout)
                         response = parse_provider_payload(route, raw_resp, time.monotonic() - start)
+                        response.context_window, response.context_source = self.windows.resolve(
+                            route, url, headers, raw_resp, response.provider, self.cfg.timeout)
+                        response.compact_after = int(response.context_window * route.compact_at)
                         if session:
                             session.route = route.name
                             session.downstream = str(raw_resp.get("provider") or "")
