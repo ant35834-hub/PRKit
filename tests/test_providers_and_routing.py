@@ -163,3 +163,86 @@ def test_auth_error_does_not_silently_fallback_and_unexpected_provider_rejected(
             },
             0.5,
         )
+
+
+def test_prose_wrapped_json_extraction_and_no_cooldown_on_invalid_json(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("TEST_KEY_B", "dummy-b")
+    cfg = parse_profiles(_sample_profiles())
+    or_route = cfg.profiles["standard"][1]
+
+    body = (
+        "I'll start by exploring the assigned scope and key files.\n\n"
+        "```json\n"
+        '{"tool_calls": [\n'
+        '  {"tool": "list_dir", "path": "lumen/gateway/lumen"}\n'
+        "]}\n"
+        "```"
+    )
+    resp = parse_provider_payload(
+        or_route,
+        {
+            "model": "deepseek/deepseek-r1",
+            "provider": "ProviderOne",
+            "choices": [{"finish_reason": "stop", "message": {"content": body}}],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+        },
+        0.2,
+    )
+    assert resp.parsed["tool_calls"] == [{"tool": "list_dir", "path": "lumen/gateway/lumen"}]
+
+    # Unparseable model JSON must fail with detail and MUST NOT put the route into cooldown.
+    state = StateStore(tmp_path / "fmt.sqlite")
+    monkeypatch.setenv("TEST_KEY_A", "dummy-a")
+    monkeypatch.setenv("TEST_KEY_C", "dummy-c")
+
+    def bad_json_on_a(url, payload, headers, timeout):
+        if payload["model"] == "gpt-5.4":
+            return {
+                "model": "gpt-5.4",
+                "choices": [{"finish_reason": "stop", "message": {"content": "not json at all"}}],
+            }
+        raise ProviderError("HTTP 404 endpoint missing")
+
+    router = ProviderRouter(cfg, state=state, http_post=bad_json_on_a)
+    with pytest.raises(ProviderError) as exc_info:
+        router.invoke("security", "s-fmt", [{"role": "user", "content": "x"}], external_approved=True)
+    msg = str(exc_info.value)
+    assert "invalid_json" in msg
+    assert "HTTP 404 endpoint missing" in msg
+    assert state.get_cooldown("route-a") == 0.0
+    assert state.get_cooldown("route-b") > 0.0
+
+
+def test_openrouter_json_mode_and_retry_on_empty_content(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("TEST_KEY_B", "dummy-b")
+    cfg = parse_profiles(_sample_profiles())
+    or_route = cfg.profiles["standard"][1]
+    _, payload, _ = build_request(or_route, cfg, "s-json", [{"role": "user", "content": "hi"}], "k2")
+    assert payload["response_format"] == {"type": "json_object"}
+
+    # content: None raises empty_response, retries the same route once, and succeeds without cooldown.
+    state = StateStore(tmp_path / "empty.sqlite")
+    attempts = {"count": 0}
+
+    def empty_then_ok(url, req_payload, headers, timeout):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return {
+                "model": "deepseek/deepseek-r1",
+                "provider": "ProviderOne",
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": None}}],
+            }
+        return {
+            "model": "deepseek/deepseek-r1",
+            "provider": "ProviderOne",
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": '{"findings": []}'}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        }
+
+    router = ProviderRouter(cfg, state=state, http_post=empty_then_ok)
+    resp = router.invoke("security", "s-retry", [{"role": "user", "content": "x"}], external_approved=True, only_route="route-b")
+    assert attempts["count"] == 2
+    assert resp.parsed == {"findings": []}
+    assert state.get_cooldown("route-b") == 0.0
+
+

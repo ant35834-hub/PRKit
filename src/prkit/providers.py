@@ -10,6 +10,7 @@ Supported adapters:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -61,11 +62,111 @@ class ProviderResponse:
     completion_tokens: int = 0
     cost_usd: float | None = None
     duration_s: float = 0.0
+    cached_prompt_tokens: int = 0
+    cache_creation_input_tokens: int = 0
+    compact_after: int = 0
     raw_usage: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ReviewSession:
+    """Owned by one role, never shared across concurrent reviews."""
+    route: str = ""
+    downstream: str = ""
+    cached: int = 0
+    created: int = 0
+    attempts: int = 0
+    prompt: int = 0
+    completion: int = 0
+    cost: float | None = None
+
+    def record(self, response: ProviderResponse) -> None:
+        self.cached += response.cached_prompt_tokens
+        self.created += response.cache_creation_input_tokens
+        self.prompt += response.prompt_tokens
+        self.completion += response.completion_tokens
+        if response.cost_usd is not None:
+            self.cost = (self.cost or 0) + response.cost_usd
+
+
+def error_detail(exc: Exception) -> str:
+    # Never persist arbitrary exception strings, request bodies or provider echoes.
+    message = str(exc)
+    safe = re.match(
+        r"Provider (?:rejected request parameters|rejected credentials|rate limited) \(HTTP \d{3}\)"
+        r"(?:: (?:token counts [\d, ]+|context limit|invalid response_format))?", message)
+    if safe:
+        return safe.group()[:240]
+    codes = re.findall(r"HTTP(?: error)? [1-5]\d\d|endpoint_not_found|empty_response|rate_limit|provider_timeout|cooldown", message)
+    if "invalid_json" in message:
+        codes.append("invalid_json")
+    if "Unexpected OpenRouter provider" in message:
+        codes.append("unexpected OpenRouter provider")
+    if "Unexpected model returned" in message:
+        codes.append("unexpected model")
+    return ", ".join(dict.fromkeys(codes))[:240] or getattr(exc, "code", type(exc).__name__)
 
 
 def _strip_code_fence(text: str) -> str:
     return re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+
+
+_ACTION_KEYS = ("findings", "lookups", "tool_calls", "actions")
+
+
+class ProviderResponseFormatError(ProviderError):
+    """Model returned malformed or schema-incomplete JSON (must not cool down healthy route)."""
+
+    code = "invalid_json"
+    no_cooldown = True
+
+
+def _extract_json_object(text: str) -> dict[str, Any]:
+    """Parse a JSON object from model output, tolerating prose around fenced JSON or raw objects."""
+    cleaned = _strip_code_fence(text)
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    # Prefer the last valid fenced JSON block when prose precedes/follows it.
+    fenced_blocks = re.findall(r"```(?:json)?\s*([\s\S]*?)```", text)
+    fallback_dict: dict[str, Any] | None = None
+    for block in reversed(fenced_blocks):
+        try:
+            parsed = json.loads(block.strip())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            if any(isinstance(parsed.get(k), list) for k in _ACTION_KEYS):
+                return parsed
+            if fallback_dict is None:
+                fallback_dict = parsed
+
+    # Fall back to scanning `{` offsets with JSONDecoder.raw_decode.
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        start = text.find("{", idx)
+        if start == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            idx = start + 1
+            continue
+        if isinstance(obj, dict):
+            if any(isinstance(obj.get(k), list) for k in _ACTION_KEYS):
+                return obj
+            if fallback_dict is None:
+                fallback_dict = obj
+        idx = max(start + 1, end)
+
+    if fallback_dict is not None:
+        return fallback_dict
+    raise ProviderResponseFormatError("Model returned invalid JSON")
 
 
 def _estimate_cost(route: RouteConfig, prompt_tokens: int, completion_tokens: int, raw_cost: Any) -> float | None:
@@ -93,6 +194,8 @@ def _http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str], 
             pass
         if exc.code in (401, 403):
             raise ProviderAuthError(f"Provider rejected credentials (HTTP {exc.code})") from exc
+        if exc.code == 404:
+            raise ProviderError("Provider HTTP 404", code="http_404") from exc
         if exc.code == 429 or b"UsageLimitError" in body or b"rate_limit" in body.lower():
             retry_hdr = exc.headers.get("Retry-After", "") if exc.headers else ""
             retry_after = float(retry_hdr) if retry_hdr.isdigit() else None
@@ -104,7 +207,14 @@ def _http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str], 
                 if isinstance(err_obj, dict):
                     msg = (err_obj.get("error") or {}).get("message") if isinstance(err_obj.get("error"), dict) else err_obj.get("message")
                     if isinstance(msg, str) and msg.strip():
-                        detail = f": {msg.strip()[:160]}"
+                        # Extract counts only from known token-limit diagnostics.
+                        counts = re.findall(r"\b[\d,]+(?=\s+tokens?\b)", msg, re.I)
+                        if counts:
+                            detail = ": token counts " + ", ".join(counts[:3])[:100]
+                        elif "context" in msg.lower():
+                            detail = ": context limit"
+                        elif "response_format" in msg:
+                            detail = ": invalid response_format"
             except ValueError:
                 pass
             raise ConfigError(f"Provider rejected request parameters (HTTP {exc.code}){detail}") from exc
@@ -144,7 +254,12 @@ def build_request(
             "messages": user_messages,
         }
         if system_parts:
-            payload["system"] = "\n\n".join(system_parts)
+            payload["system"] = [{"type": "text", "text": "\n\n".join(system_parts),
+                                  "cache_control": {"type": "ephemeral"}}]
+            if user_messages and user_messages[0]["role"] == "user":
+                payload["messages"] = [{"role": "user", "content": [
+                    {"type": "text", "text": user_messages[0]["content"], "cache_control": {"type": "ephemeral"}}
+                ]}, *user_messages[1:]]
         budget_map = {
             "low": min(2048, max(1024, max_tokens // 4)),
             "medium": min(6144, max(1024, max_tokens // 3)),
@@ -214,11 +329,13 @@ def build_request(
             provider_cfg["quantizations"] = list(STRICT_PRECISION_QUANTIZATIONS)
         or_effort = "high" if effective_effort == "max" and not route.effort else effective_effort
         payload["reasoning"] = {"effort": or_effort, "exclude": True}
+        payload["response_format"] = {"type": "json_object"}
         payload["provider"] = provider_cfg
         headers["Authorization"] = f"Bearer {api_key}"
         return url, payload, headers
 
     if adapter == "openai":
+        payload["prompt_cache_key"] = hashlib.sha256(session_id.encode()).hexdigest()
         payload.pop("max_tokens", None)
         payload["max_completion_tokens"] = max_tokens
         oa_effort = "high" if effective_effort == "max" and not route.effort else effective_effort
@@ -309,7 +426,10 @@ def parse_provider_payload(
                 raise ProviderError(f"Unexpected OpenRouter provider: {result.get('provider')!r}")
         if answer.get("finish_reason") != "stop":
             raise ProviderError(f"Incomplete response: finish_reason={answer.get('finish_reason')!r}")
-        body = str((answer.get("message") or {}).get("content", "")).strip()
+        raw_content = (answer.get("message") or {}).get("content")
+        body = raw_content.strip() if isinstance(raw_content, str) else ""
+        if not body:
+            raise ProviderResponseFormatError("Model returned empty content", code="empty_response")
         usage = result.get("usage") or {}
         pt = int(usage.get("prompt_tokens", 0))
         ct = int(usage.get("completion_tokens", 0))
@@ -317,16 +437,19 @@ def parse_provider_payload(
         provider_name = str(result.get("provider") or adapter)
         raw_cost = usage.get("cost")
 
-    try:
-        parsed = json.loads(_strip_code_fence(body))
-    except json.JSONDecodeError as exc:
-        raise ProviderError("Model returned invalid JSON") from exc
+    cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+                 or usage.get("cached_tokens") or usage.get("cache_read_input_tokens")
+                 or usage.get("cachedContentTokenCount") or 0)
+    created = int(usage.get("cache_creation_input_tokens") or 0)
+    if adapter == "anthropic":
+        pt += cached + created
+    parsed = _extract_json_object(body)
 
     has_valid_action = any(
-        isinstance(parsed.get(k), list) for k in ("findings", "lookups", "tool_calls", "actions")
+        isinstance(parsed.get(k), list) for k in _ACTION_KEYS
     )
     if not isinstance(parsed, dict) or not has_valid_action:
-        raise ProviderError("Model JSON missing required 'findings', 'lookups', or 'tool_calls' list")
+        raise ProviderResponseFormatError("Model JSON missing required 'findings', 'lookups', or 'tool_calls' list")
 
     return ProviderResponse(
         route_label=f"{route.name}/{reported_model or route.model}",
@@ -339,6 +462,9 @@ def parse_provider_payload(
         completion_tokens=ct,
         cost_usd=_estimate_cost(route, pt, ct, raw_cost),
         duration_s=duration_s,
+        cached_prompt_tokens=cached,
+        cache_creation_input_tokens=created,
+        compact_after=int(route.context_window * route.compact_at),
         raw_usage=usage if isinstance(usage, dict) else {},
     )
 
@@ -375,6 +501,7 @@ class ProviderRouter:
         *,
         external_approved: bool = False,
         only_route: str | None = None,
+        session: ReviewSession | None = None,
         probe: bool = False,
         profile_override: str | None = None,
         effort_override: str | None = None,
@@ -387,6 +514,9 @@ class ProviderRouter:
             raise ConfigError(f"No routes configured for profile {profile_name!r}")
 
         errors: list[str] = []
+        failure_codes: set[str] = set()
+        if session and session.route:
+            routes = sorted(routes, key=lambda r: r.name != session.route)
         for route in routes:
             if only_route and route.name != only_route:
                 continue
@@ -408,6 +538,7 @@ class ProviderRouter:
                     return ProviderResponse(
                         route_label=f"{route.name}/{route.model}",
                         adapter="mock",
+                        compact_after=int(route.context_window * route.compact_at),
                         provider="mock",
                         model=route.model,
                         parsed=parsed,
@@ -430,8 +561,24 @@ class ProviderRouter:
                     probe=probe,
                     effort=effort_override,
                 )
-                raw_resp = self.http_post(url, payload, headers, self.cfg.timeout)
-                return parse_provider_payload(route, raw_resp, time.monotonic() - start)
+                if (session and session.route == route.name and session.downstream
+                        and route.adapter == "openrouter" and not route.endpoint):
+                    # Prefer the last successful provider, allowing failover only if unavailable.
+                    payload["provider"]["order"] = [session.downstream]
+                for attempt in range(2):
+                    try:
+                        raw_resp = self.http_post(url, payload, headers, self.cfg.timeout)
+                        response = parse_provider_payload(route, raw_resp, time.monotonic() - start)
+                        if session:
+                            session.route = route.name
+                            session.downstream = str(raw_resp.get("provider") or "")
+                        if self.state and (probe or only_route):
+                            self.state.set_cooldown(route.name, 0)
+                        return response
+                    except ProviderResponseFormatError as exc:
+                        if attempt == 0:
+                            continue
+                        raise exc
 
             except ProviderAuthError:
                 raise
@@ -443,17 +590,34 @@ class ProviderRouter:
                 if self.state is not None:
                     delay = exc.retry_after if exc.retry_after is not None else float(self.cfg.cooldown)
                     self.state.set_cooldown(route.name, time.time() + delay)
-                errors.append(f"{route.name}:rate_limit")
+                failure_codes.add(exc.code)
+                errors.append(f"{route.name}:rate_limit ({error_detail(exc)})")
             except ProviderError as exc:
-                if self.state is not None and self.cfg.cooldown > 0:
+                failure_codes.add(exc.code)
+                if route.adapter == "openrouter" and route.endpoint and (
+                    exc.code == "http_404" or re.search(r"HTTP(?: error)? 404\b", str(exc))
+                ):
+                    if self.state:
+                        self.state.set_cooldown(route.name, time.time() + 1800, "endpoint_not_found")
+                    errors.append(f"{route.name}:endpoint_not_found (HTTP 404 endpoint missing)")
+                    continue
+                if (
+                    self.state is not None
+                    and self.cfg.cooldown > 0
+                    and not getattr(exc, "no_cooldown", False)
+                ):
                     # Short circuit-breaker cooldown on 5xx / timeout so parallel workers fail over fast
                     backoff = max(30.0, float(self.cfg.cooldown) / 4.0)
                     self.state.set_cooldown(route.name, time.time() + backoff)
-                errors.append(f"{route.name}:{exc.code}")
+                detail = str(exc).splitlines()[0][:80] if str(exc) else ""
+                errors.append(f"{route.name}:{exc.code}:{detail}" if detail else f"{route.name}:{exc.code}")
 
         if only_route and not errors:
             raise ConfigError(f"Route {only_route!r} not found in profile {profile_name!r}")
-        raise ProviderError(f"No eligible reviewer response ({', '.join(errors) or 'no routes'})")
+        if errors and all("endpoint_not_found" in e for e in errors):
+            raise ProviderError(", ".join(errors), code="endpoint_not_found")
+        code = "provider_timeout" if "provider_timeout" in failure_codes else None
+        raise ProviderError(f"No eligible reviewer response ({', '.join(errors) or 'no routes'})", code=code)
 
     def _run_mock(self, route: RouteConfig, role: str, messages: list[dict[str, str]]) -> dict[str, Any]:
         if self.mock_handler is not None:

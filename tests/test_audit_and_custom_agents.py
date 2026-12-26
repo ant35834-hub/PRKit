@@ -286,6 +286,13 @@ def test_end_to_end_codebase_audit_report_and_explicit_approval(tmp_path: Path):
     shown = engine.show_finding(result["audit_id"], "A-backend_auditor-1")
     assert shown["patch"] and "tenant_id" in shown["patch"]
 
+    run_cli(["setup", "--data-dir", str(data_dir), "--demo-profile"])
+    code, preview = run_cli(["audit", "accept", "--finding", "A-backend_auditor-1",
+                             "--dry-run", "--repo-dir", str(repo), "--data-dir", str(data_dir)])
+    assert code == 0 and preview["apply"]["dry_run"]
+    assert engine.get_audit_view(result["audit_id"])["findings_open"] == 1
+    assert _git(repo, "status", "--porcelain") == ""
+
     decided = engine.decide_finding(
         result["audit_id"],
         "A-backend_auditor-1",
@@ -451,7 +458,24 @@ def test_gemini_adapter_local_private_and_5xx_cooldown(monkeypatch, tmp_path: Pa
     assert len([u for u in seen if "gemini" in u]) == 1  # skipped on 2nd call due to cooldown
 
 
-def test_multi_turn_agentic_sandbox_write_test_and_verify(tmp_path: Path):
+def test_multi_turn_agentic_sandbox_write_test_and_verify(tmp_path: Path, monkeypatch):
+    import os
+
+    image = os.environ.get("PRKIT_TEST_PYTHON_IMAGE")
+    if not image:
+        # Offline contract test. Set PRKIT_TEST_PYTHON_IMAGE to exercise the real container.
+        image = "python@sha256:" + "0" * 64
+
+        def container(runtime, files, cmd, digest, **kw):
+            assert digest == image and "test_calc.py" in files
+            fixed = "if b == 0" in files["calc.py"]
+            return {"harness": " ".join(cmd), "exit_code": 0 if fixed else 1,
+                    "stderr": "" if fixed else "ZeroDivisionError", "isolation_tier": "container"}
+
+        for module in ("prkit.agent_loop", "prkit.sandbox"):
+            monkeypatch.setattr(module + ".find_docker_binary", lambda: "docker")
+            monkeypatch.setattr(module + ".run_command_in_container", container)
+
     repo = tmp_path / "agentic_repo"
     repo.mkdir()
     _git(repo, "init", "-b", "main")
@@ -477,7 +501,7 @@ def test_multi_turn_agentic_sandbox_write_test_and_verify(tmp_path: Path):
     _git(repo, "commit", "-m", "init")
 
     data_dir = tmp_path / "home"
-    profiles = parse_profiles({"effort": "max", "standard": [{"name": "m", "adapter": "mock", "model": "mock-ag"}]})
+    profiles = parse_profiles({"effort": "max", "images": {"python": image}, "standard": [{"name": "m", "adapter": "mock", "model": "mock-ag"}]})
     state = StateStore(data_dir / "prkit.sqlite")
     turn = {"n": 0}
 
@@ -502,7 +526,7 @@ def test_multi_turn_agentic_sandbox_write_test_and_verify(tmp_path: Path):
                 ]
             }
         if turn["n"] == 2:
-            # Verify real failure output (ZeroDivisionError) was returned to the agent!
+            # Verify failure output (ZeroDivisionError) was returned to the agent!
             assert "ZeroDivisionError" in messages[-1]["content"]
             # Turn 2: agent fixes calc.py in the ephemeral sandbox and re-runs test -> should PASS
             return {
@@ -593,4 +617,75 @@ def test_cli_crud_atomic_enroll_and_ctypes_dpapi(tmp_path: Path):
     assert code == 0
     code, listed = run_cli(["--data-dir", str(data_dir), "repo", "list"])
     assert listed["repos"] == []
+
+
+def test_agentic_audit_bounds_inline_chars_and_skips_binary_assets(tmp_path: Path):
+    from prkit.audit import AGENTIC_DEFAULT_INLINE_CHARS, build_audit_messages, read_git_snapshot
+
+    repo = tmp_path / "big-repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "app.py").write_text("x = 1\n" * 4000, encoding="utf-8")
+    (repo / "big.py").write_text("y = 2\n" * 25000, encoding="utf-8")
+    (repo / "icon.icns").write_text("fake-text-icns-asset", encoding="utf-8")
+    (repo / "font.woff2").write_text("fake-text-woff2-asset", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+
+    _, snap, omitted = read_git_snapshot(repo, ref="HEAD")
+    assert "app.py" in snap and "big.py" in snap
+    assert "icon.icns" not in snap and "icon.icns" in omitted
+    assert "font.woff2" not in snap and "font.woff2" in omitted
+
+    msgs = build_audit_messages(
+        agent_name="core",
+        agent=None,
+        assigned_files=["app.py", "big.py"],
+        snapshot=snap,
+        guide_paths=(),
+        max_chars=0,
+        agentic_mode=True,
+    )
+    user_payload = msgs[1]["content"]
+    assert '"assigned_file_count": 2' in user_payload
+    assert '"assigned_files": ["app.py", "big.py"]' in user_payload
+    assert len(user_payload) < AGENTIC_DEFAULT_INLINE_CHARS + 10_000
+
+
+def test_agentic_loop_warns_final_turn_and_forces_synthesis(tmp_path: Path):
+    from prkit.agent_loop import AgenticSandboxSession, run_agentic_loop
+
+    profiles = parse_profiles({
+        "effort": "high",
+        "standard": [{"name": "mock", "adapter": "mock", "model": "m1"}],
+    })
+    seen_last_messages: list[str] = []
+
+    def stubborn_mock(route, role, messages):
+        last_user = messages[-1]["content"]
+        seen_last_messages.append(last_user)
+        if "Tool budget exhausted" in last_user:
+            return {"diagnosis": "synthesized", "findings": []}
+        return {"tool_calls": [{"tool": "list_dir", "path": "."}]}
+
+    router = ProviderRouter(profiles, state=StateStore(tmp_path / "loop.sqlite"), mock_handler=stubborn_mock)
+    session = AgenticSandboxSession(snapshot={"a.py": "x = 1\n"}, images={}, test_profiles={})
+    final_resp, attempts, *_ = run_agentic_loop(
+        router=router,
+        role="core",
+        session_id="s-wrap",
+        messages=[{"role": "user", "content": "audit"}],
+        session=session,
+        max_turns=2,
+    )
+    assert final_resp is not None
+    assert final_resp.parsed == {"diagnosis": "synthesized", "findings": []}
+    assert attempts == 4  # t0, t1, t2 (still tool_calls), final forced synthesis
+    assert "Remaining tool-call turns: 1" in seen_last_messages[1]
+    assert "FINAL turn (0 tool-call turns remaining)" in seen_last_messages[2]
+    assert "Tool budget exhausted" in seen_last_messages[3]
+
+
 

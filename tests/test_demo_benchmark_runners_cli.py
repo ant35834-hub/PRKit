@@ -101,3 +101,16 @@ def test_cli_setup_init_idempotency_doctor_and_runners(tmp_path: Path):
     assert "permissions:\n  contents: read" in wf
     assert "persist-credentials: false" in wf
     assert "runs-on: [self-hosted, local, linux]" in wf
+
+
+def test_global_flags_accepted_after_subcommands(tmp_path: Path):
+    data_dir = tmp_path / "post-flags-home"
+    repo_dir = tmp_path / "post-flags-repo"
+    repo_dir.mkdir()
+    code, _ = run_cli(["setup", "--demo-profile", "--data-dir", str(data_dir)])
+    assert code == EXIT_OK
+    code, listed = run_cli(["repo", "list", "--data-dir", str(data_dir), "--json"])
+    assert code == EXIT_OK and listed["repos"] == []
+    code, doc = run_cli(["doctor", "--data-dir", str(data_dir), "--repo-dir", str(repo_dir)])
+    assert code == EXIT_OK and doc["paid_calls_made"] == 0
+

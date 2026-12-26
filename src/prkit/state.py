@@ -22,7 +22,7 @@ from typing import Any, Iterator
 from prkit import SCHEMA_VERSION
 from prkit.errors import BudgetExceededError, ConfigError, PendingError
 
-DB_SCHEMA_VERSION = 2
+DB_SCHEMA_VERSION = 3
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -249,6 +249,7 @@ class StateStore:
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            conn.execute("BEGIN IMMEDIATE")
             ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
             if ver < 2:
                 # Migration v1 -> v2: add actor_type tracking to findings & audit_findings
@@ -256,7 +257,15 @@ class StateStore:
                     cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
                     if "actor_type" not in cols:
                         conn.execute(f"ALTER TABLE {tbl} ADD COLUMN actor_type TEXT NOT NULL DEFAULT ''")
+            if ver < 3:
+                for tbl in ("role_runs", "audit_agent_runs"):
+                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN error_detail TEXT NOT NULL DEFAULT ''")
+                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN cached_prompt_tokens INTEGER NOT NULL DEFAULT 0")
+                    conn.execute(f"ALTER TABLE {tbl} ADD COLUMN cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0")
+                conn.execute("ALTER TABLE provider_cooldowns ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
                 conn.execute(f"PRAGMA user_version = {DB_SCHEMA_VERSION}")
+
+            conn.commit()
 
     def claim_round(
         self,
@@ -445,6 +454,9 @@ class StateStore:
         model: str = "",
         generation_id: str = "",
         prompt_tokens: int = 0,
+        cached_prompt_tokens: int = 0,
+        cache_creation_input_tokens: int = 0,
+        error_detail: str = "",
         completion_tokens: int = 0,
         cost_usd: float | None = None,
         diagnosis: str = "",
@@ -459,9 +471,9 @@ class StateStore:
                 INSERT INTO role_runs (
                     host, installation_id, repo_id, pr_number, request_id, role,
                     state, attempts, route_label, provider, model, generation_id,
-                    prompt_tokens, completion_tokens, cost_usd, diagnosis,
+                    prompt_tokens, cached_prompt_tokens, cache_creation_input_tokens, error_detail, completion_tokens, cost_usd, diagnosis,
                     error_category, cache_stamp, billing_uncertain, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(host, installation_id, repo_id, pr_number, request_id, role) DO UPDATE SET
                     state=excluded.state,
                     attempts=excluded.attempts,
@@ -470,6 +482,9 @@ class StateStore:
                     model=excluded.model,
                     generation_id=excluded.generation_id,
                     prompt_tokens=excluded.prompt_tokens,
+                    cached_prompt_tokens=excluded.cached_prompt_tokens,
+                    cache_creation_input_tokens=excluded.cache_creation_input_tokens,
+                    error_detail=excluded.error_detail,
                     completion_tokens=excluded.completion_tokens,
                     cost_usd=excluded.cost_usd,
                     diagnosis=excluded.diagnosis,
@@ -491,7 +506,7 @@ class StateStore:
                     provider,
                     model,
                     generation_id,
-                    prompt_tokens,
+                    prompt_tokens, cached_prompt_tokens, cache_creation_input_tokens, error_detail,
                     completion_tokens,
                     cost_usd,
                     diagnosis,
@@ -519,6 +534,7 @@ class StateStore:
             row = conn.execute(
                 """
                 SELECT
+                    COALESCE(SUM(cached_prompt_tokens), 0) AS cached_prompt_tokens,
                     COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
                     COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
                     COALESCE(SUM(COALESCE(cost_usd, 0.0)), 0.0) AS cost_usd,
@@ -529,6 +545,7 @@ class StateStore:
                 (scope.host, scope.installation_id, scope.repo_id, pr_number),
             ).fetchone()
             return {
+                **cache_stats(dict(row)),
                 "prompt_tokens": int(row["prompt_tokens"] or 0),
                 "completion_tokens": int(row["completion_tokens"] or 0),
                 "total_tokens": int((row["prompt_tokens"] or 0) + (row["completion_tokens"] or 0)),
@@ -755,14 +772,21 @@ class StateStore:
             ).fetchone()
             return float(row["until_ts"]) if row else 0.0
 
-    def set_cooldown(self, route_name: str, until_ts: float) -> None:
+    def endpoint_warnings(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            return [dict(row) for row in conn.execute(
+                "SELECT * FROM provider_cooldowns WHERE reason='endpoint_not_found' AND until_ts>?",
+                (time.time(),),
+            )]
+
+    def set_cooldown(self, route_name: str, until_ts: float, reason: str = "") -> None:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO provider_cooldowns (route_name, until_ts) VALUES (?, ?)
-                ON CONFLICT(route_name) DO UPDATE SET until_ts=excluded.until_ts
+                INSERT INTO provider_cooldowns (route_name, until_ts, reason) VALUES (?, ?, ?)
+                ON CONFLICT(route_name) DO UPDATE SET until_ts=excluded.until_ts, reason=excluded.reason
                 """,
-                (route_name, until_ts),
+                (route_name, until_ts, reason),
             )
 
     def get_cursor(self, scope: RepoScope) -> dict[str, Any]:
@@ -880,6 +904,9 @@ class StateStore:
         files_assigned: int = 0,
         attempts: int = 1,
         prompt_tokens: int = 0,
+        cached_prompt_tokens: int = 0,
+        cache_creation_input_tokens: int = 0,
+        error_detail: str = "",
         completion_tokens: int = 0,
         cost_usd: float | None = None,
         diagnosis: str = "",
@@ -891,9 +918,9 @@ class StateStore:
                 """
                 INSERT INTO audit_agent_runs (
                     audit_id, agent, state, effort, route_label, provider, model,
-                    files_assigned, attempts, prompt_tokens, completion_tokens,
+                    files_assigned, attempts, prompt_tokens, cached_prompt_tokens, cache_creation_input_tokens, error_detail, completion_tokens,
                     cost_usd, diagnosis, error_category, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(audit_id, agent) DO UPDATE SET
                     state=excluded.state,
                     effort=excluded.effort,
@@ -903,6 +930,9 @@ class StateStore:
                     files_assigned=excluded.files_assigned,
                     attempts=excluded.attempts,
                     prompt_tokens=excluded.prompt_tokens,
+                    cached_prompt_tokens=excluded.cached_prompt_tokens,
+                    cache_creation_input_tokens=excluded.cache_creation_input_tokens,
+                    error_detail=excluded.error_detail,
                     completion_tokens=excluded.completion_tokens,
                     cost_usd=excluded.cost_usd,
                     diagnosis=excluded.diagnosis,
@@ -919,7 +949,7 @@ class StateStore:
                     model,
                     files_assigned,
                     attempts,
-                    prompt_tokens,
+                    prompt_tokens, cached_prompt_tokens, cache_creation_input_tokens, error_detail,
                     completion_tokens,
                     cost_usd,
                     diagnosis,
@@ -941,6 +971,7 @@ class StateStore:
             row = conn.execute(
                 """
                 SELECT
+                    COALESCE(SUM(cached_prompt_tokens), 0) AS cached_prompt_tokens,
                     COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
                     COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
                     COALESCE(SUM(COALESCE(cost_usd, 0.0)), 0.0) AS cost_usd
@@ -950,6 +981,7 @@ class StateStore:
                 (audit_id,),
             ).fetchone()
             return {
+                **cache_stats(dict(row)),
                 "prompt_tokens": int(row["prompt_tokens"] or 0),
                 "completion_tokens": int(row["completion_tokens"] or 0),
                 "total_tokens": int((row["prompt_tokens"] or 0) + (row["completion_tokens"] or 0)),
@@ -1152,3 +1184,8 @@ class StateStore:
             "decision_at": row["decision_at"],
             "resolution_evidence": row["resolution_evidence"],
         }
+
+def cache_stats(row: dict[str, Any]) -> dict[str, Any]:
+    cached = int(row.get("cached_prompt_tokens") or 0)
+    prompt = int(row.get("prompt_tokens") or 0)
+    return {"cached_prompt_tokens": cached, "cache_hit_percent": round(100 * cached / prompt, 2) if prompt else 0.0}

@@ -28,3 +28,11 @@ python scripts/build_release.py
 ## License
 
 By submitting a contribution, you agree that your work is licensed under the Apache License, Version 2.0 (see [LICENSE](LICENSE)).
+
+On Windows, if pytest cannot create tmp_path because of stale permissions in the shared temporary directory, use a new disposable directory for each run. Pytest clears the directory supplied to --basetemp.
+
+~~~powershell
+python -m pytest -q --basetemp (Join-Path $env:TEMP ("prkit-" + [guid]::NewGuid()))
+~~~
+
+The default multi-turn regression uses a simulated container response. To run it with Docker or Podman, set PRKIT_TEST_PYTHON_IMAGE to the full local python@sha256 digest reference and run python -m pytest -q tests/test_audit_and_custom_agents.py::test_multi_turn_agentic_sandbox_write_test_and_verify. The image must contain Python, /bin/sh and tar.
