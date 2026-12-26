@@ -67,6 +67,18 @@ SOURCE_PRIORITY_EXTS = frozenset({
     ".sql", ".sh", ".ps1",
 })
 
+BINARY_ASSET_EXTS = frozenset({
+    ".icns", ".ico", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".pdf", ".zip", ".tar", ".gz", ".xls", ".xlsx",
+    ".exe", ".dll", ".so", ".dylib",
+})
+
+# Default initial inline excerpt budget for agentic_sandbox audits when max_chars == 0.
+# Prevents overflowing 1M-token provider context windows while leaving all assigned_files
+# listed and readable on demand via agentic tools.
+AGENTIC_DEFAULT_INLINE_CHARS = 120_000
+
 
 def _git_run(repo_dir: Path, *args: str, stdin_bytes: bytes | None = None) -> bytes:
     proc = subprocess.run(
@@ -108,6 +120,9 @@ def read_git_snapshot(
             omitted.append(rel)
             continue
         if is_private_path(rel, exclude_lockfiles=True):
+            omitted.append(rel)
+            continue
+        if Path(rel).suffix.lower() in BINARY_ASSET_EXTS:
             omitted.append(rel)
             continue
         eligible.append(rel)
@@ -273,7 +288,11 @@ def build_audit_messages(
         else:
             guides_payload[gpath] = cleaned
 
-    # Build numbered source excerpts (respecting explicit config caps if set; otherwise uncapped)
+    # Build numbered source excerpts. In agentic_sandbox mode, bound initial inline excerpts
+    # when max_chars is unset so large repos never overflow provider context limits; agents
+    # still receive the complete assigned_files list and can read any file via tools.
+    if agentic_mode and max_chars <= 0:
+        max_chars = AGENTIC_DEFAULT_INLINE_CHARS
     excerpts: list[str] = []
     remaining = max_chars
     included_files: list[str] = []

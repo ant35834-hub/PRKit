@@ -620,9 +620,37 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _hoist_global_flags(argv: list[str]) -> list[str]:
+    """Allow global --data-dir, --repo-dir, and --json flags before or after subcommands."""
+    leading: list[str] = []
+    rest: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            rest.extend(argv[i:])
+            break
+        if tok == "--json":
+            leading.append(tok)
+            i += 1
+            continue
+        if tok in ("--data-dir", "--repo-dir") and i + 1 < len(argv):
+            leading.extend([tok, argv[i + 1]])
+            i += 2
+            continue
+        if tok.startswith(("--data-dir=", "--repo-dir=")):
+            leading.append(tok)
+            i += 1
+            continue
+        rest.append(tok)
+        i += 1
+    return leading + rest
+
+
 def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(_hoist_global_flags(raw_argv))
     data_dir = Path(args.data_dir).expanduser().resolve() if args.data_dir else default_data_dir()
     repo_dir = Path(args.repo_dir).expanduser().resolve() if args.repo_dir else Path.cwd()
 

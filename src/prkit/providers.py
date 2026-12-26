@@ -68,6 +68,64 @@ def _strip_code_fence(text: str) -> str:
     return re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
 
 
+_ACTION_KEYS = ("findings", "lookups", "tool_calls", "actions")
+
+
+class ProviderResponseFormatError(ProviderError):
+    """Model returned malformed or schema-incomplete JSON (must not cool down healthy route)."""
+
+    code = "invalid_json"
+    no_cooldown = True
+
+
+def _extract_json_object(text: str) -> dict[str, Any]:
+    """Parse a JSON object from model output, tolerating prose around fenced JSON or raw objects."""
+    cleaned = _strip_code_fence(text)
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    # Prefer the last valid fenced JSON block when prose precedes/follows it.
+    fenced_blocks = re.findall(r"```(?:json)?\s*([\s\S]*?)```", text)
+    fallback_dict: dict[str, Any] | None = None
+    for block in reversed(fenced_blocks):
+        try:
+            parsed = json.loads(block.strip())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            if any(isinstance(parsed.get(k), list) for k in _ACTION_KEYS):
+                return parsed
+            if fallback_dict is None:
+                fallback_dict = parsed
+
+    # Fall back to scanning `{` offsets with JSONDecoder.raw_decode.
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        start = text.find("{", idx)
+        if start == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            idx = start + 1
+            continue
+        if isinstance(obj, dict):
+            if any(isinstance(obj.get(k), list) for k in _ACTION_KEYS):
+                return obj
+            if fallback_dict is None:
+                fallback_dict = obj
+        idx = max(start + 1, end)
+
+    if fallback_dict is not None:
+        return fallback_dict
+    raise ProviderResponseFormatError("Model returned invalid JSON")
+
+
 def _estimate_cost(route: RouteConfig, prompt_tokens: int, completion_tokens: int, raw_cost: Any) -> float | None:
     if isinstance(raw_cost, (int, float)) and raw_cost >= 0:
         return float(raw_cost)
@@ -317,16 +375,13 @@ def parse_provider_payload(
         provider_name = str(result.get("provider") or adapter)
         raw_cost = usage.get("cost")
 
-    try:
-        parsed = json.loads(_strip_code_fence(body))
-    except json.JSONDecodeError as exc:
-        raise ProviderError("Model returned invalid JSON") from exc
+    parsed = _extract_json_object(body)
 
     has_valid_action = any(
-        isinstance(parsed.get(k), list) for k in ("findings", "lookups", "tool_calls", "actions")
+        isinstance(parsed.get(k), list) for k in _ACTION_KEYS
     )
     if not isinstance(parsed, dict) or not has_valid_action:
-        raise ProviderError("Model JSON missing required 'findings', 'lookups', or 'tool_calls' list")
+        raise ProviderResponseFormatError("Model JSON missing required 'findings', 'lookups', or 'tool_calls' list")
 
     return ProviderResponse(
         route_label=f"{route.name}/{reported_model or route.model}",
@@ -445,11 +500,16 @@ class ProviderRouter:
                     self.state.set_cooldown(route.name, time.time() + delay)
                 errors.append(f"{route.name}:rate_limit")
             except ProviderError as exc:
-                if self.state is not None and self.cfg.cooldown > 0:
+                if (
+                    self.state is not None
+                    and self.cfg.cooldown > 0
+                    and not getattr(exc, "no_cooldown", False)
+                ):
                     # Short circuit-breaker cooldown on 5xx / timeout so parallel workers fail over fast
                     backoff = max(30.0, float(self.cfg.cooldown) / 4.0)
                     self.state.set_cooldown(route.name, time.time() + backoff)
-                errors.append(f"{route.name}:{exc.code}")
+                detail = str(exc).splitlines()[0][:80] if str(exc) else ""
+                errors.append(f"{route.name}:{exc.code}:{detail}" if detail else f"{route.name}:{exc.code}")
 
         if only_route and not errors:
             raise ConfigError(f"Route {only_route!r} not found in profile {profile_name!r}")

@@ -594,3 +594,39 @@ def test_cli_crud_atomic_enroll_and_ctypes_dpapi(tmp_path: Path):
     code, listed = run_cli(["--data-dir", str(data_dir), "repo", "list"])
     assert listed["repos"] == []
 
+
+def test_agentic_audit_bounds_inline_chars_and_skips_binary_assets(tmp_path: Path):
+    from prkit.audit import AGENTIC_DEFAULT_INLINE_CHARS, build_audit_messages, read_git_snapshot
+
+    repo = tmp_path / "big-repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / "app.py").write_text("x = 1\n" * 4000, encoding="utf-8")
+    (repo / "big.py").write_text("y = 2\n" * 25000, encoding="utf-8")
+    (repo / "icon.icns").write_text("fake-text-icns-asset", encoding="utf-8")
+    (repo / "font.woff2").write_text("fake-text-woff2-asset", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+
+    _, snap, omitted = read_git_snapshot(repo, ref="HEAD")
+    assert "app.py" in snap and "big.py" in snap
+    assert "icon.icns" not in snap and "icon.icns" in omitted
+    assert "font.woff2" not in snap and "font.woff2" in omitted
+
+    msgs = build_audit_messages(
+        agent_name="core",
+        agent=None,
+        assigned_files=["app.py", "big.py"],
+        snapshot=snap,
+        guide_paths=(),
+        max_chars=0,
+        agentic_mode=True,
+    )
+    user_payload = msgs[1]["content"]
+    assert '"assigned_file_count": 2' in user_payload
+    assert '"assigned_files": ["app.py", "big.py"]' in user_payload
+    assert len(user_payload) < AGENTIC_DEFAULT_INLINE_CHARS + 10_000
+
+
