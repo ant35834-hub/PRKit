@@ -1,5 +1,7 @@
 # Configuration Reference
 
+**Version boundary** — This page describes the current review and audit settings. The [planned spending policy](execution-and-approvals.md#money) introduces a finite project total, explicit approval by default and optional bounded automatic approval. The existing per-PR and audit settings alone cannot enforce that policy. No new settings in the design are active yet.
+
 PRKit separates **operator-controlled configuration** (in `PRKIT_HOME`) from **repository-local configuration** (in `.prkit/`).
 
 ## 1. Operator Registry (`<PRKIT_HOME>/registry.toml`)

@@ -531,6 +531,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
 
     sub = parser.add_subparsers(dest="command", required=True)
+    from prkit import develop
+    develop.register(sub)
 
     p_setup = sub.add_parser("setup", help="Initialize per-user PRKit configuration and SQLite state")
     p_setup.add_argument("--demo-profile", action="store_true", help="Write a mock demo profile")
@@ -825,6 +827,9 @@ def run_cli(argv: list[str] | None = None) -> tuple[int, Any]:
     repo_dir = Path(args.repo_dir).expanduser().resolve() if args.repo_dir else Path.cwd()
 
     cmd = args.command
+    if cmd == "develop":
+        from prkit import develop
+        return develop.command(args, data_dir)
     if cmd == "setup":
         return EXIT_OK, _cmd_setup(args, data_dir)
     if cmd == "init":

@@ -24,12 +24,12 @@ When a coding agent opens a pull request, asking the same session to grade its o
 
 **PowerShell (Windows):**
 ```powershell
-.\scripts\install.ps1 -Wheel .\dist\prkit-0.1.0-py3-none-any.whl
+.\scripts\install.ps1 -Wheel .\dist\prkit-0.2.0a1-py3-none-any.whl
 ```
 
 **POSIX (macOS / Linux):**
 ```bash
-./scripts/install.sh ./dist/prkit-0.1.0-py3-none-any.whl
+./scripts/install.sh ./dist/prkit-0.2.0a1-py3-none-any.whl
 ```
 
 ### 2. Try the no-key local demo first
@@ -123,7 +123,20 @@ Ready PR -> [Existing CI runs in parallel]
 
 ---
 
+## Develop alpha
+
+[Run a verified Python CLI build](docs/develop-alpha.md) from a JSON assignment, or test a local script in a pinned offline container. The optional DeepSeek route requires explicit approval. See the [evidence and open gates](docs/develop-evidence.md) before use.
+
 ## Documentation
+
+**Development roadmap** — PRKit is expanding from independent review to persistent, user-directed software development. The following links describe agreed goals and planned work. The feature matrix above describes the current release.
+
+- [Product vision and 30 acceptance examples](VISION.md)
+- [Development architecture and agent coordination](docs/development-pipeline-design.md)
+- [Harnesses, external access and spending approvals](docs/execution-and-approvals.md)
+- [Implementation backlog and first assignment](docs/implementation-plan.md)
+
+**Current release** — Use these guides for the commands and configuration available today.
 
 - [Quickstart](docs/quickstart.md)
 - [Configuration Reference](docs/configuration.md)
