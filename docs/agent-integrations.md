@@ -2,7 +2,9 @@
 
 PRKit's CLI and JSON output are completely independent of any coding agent's SDK.
 
-> **Important:** An unopened agent session cannot automatically wake up to act on findings. PRKit persists all findings and patch artifacts in local SQLite for your next session. Never configure PRKit to launch autonomous background developers.
+> **Current Review mode** — PRKit saves findings and patch artifacts for your next session. It has no mechanism to wake a closed coding client or launch an autonomous background developer.
+
+**Planned Develop mode** — The [orchestrator contract](execution-and-approvals.md#orchestrator) describes how a built-in or external agent could use Swarm for delegation and reconnect to a saved project. The client recipes below do not implement that interface. Enrolling a repository for review grants no development authority.
 
 ## Copyable Agent Instruction Block
 

@@ -1,0 +1,50 @@
+{
+  "goal": "Read one JSON array of [sku, signed integer quantity] stock changes on stdin. Print a JSON object of final totals including zeros. Reject invalid JSON, malformed rows, blank or non-string SKU, booleans or noninteger quantity, and any intermediate negative stock with exit 2 and no stdout. Preserve SKU spelling.",
+  "cases": [
+    {
+      "stdin": "[[\"ink\",3],[\"ink\",-3]]",
+      "expected": {
+        "ink": 0
+      }
+    },
+    {
+      "stdin": "[]",
+      "expected": {}
+    },
+    {
+      "stdin": "[[\"a\",-1],[\"a\",2]]",
+      "expected": null
+    },
+    {
+      "stdin": "[[\"a\",true]]",
+      "expected": null
+    },
+    {
+      "stdin": "[[\"  \",2]]",
+      "expected": null
+    },
+    {
+      "stdin": "[[\"آب\",4],[\"Tea\",3],[\"آب\",-1]]",
+      "expected": {
+        "آب": 3,
+        "Tea": 3
+      }
+    },
+    {
+      "stdin": "[[\"a\",1.5]]",
+      "expected": null
+    },
+    {
+      "stdin": "[[\"a\",1,2]]",
+      "expected": null
+    },
+    {
+      "stdin": "{}",
+      "expected": null
+    },
+    {
+      "stdin": "[",
+      "expected": null
+    }
+  ]
+}

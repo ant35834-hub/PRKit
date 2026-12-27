@@ -1,5 +1,7 @@
 # Security & Privacy Threat Model
 
+**Current release** — This page covers the Review and audit runtime. The [planned execution controls](execution-and-approvals.md) describe how Develop would isolate agents and mediate external access. The existing external processing setting does not grant an agent permission to browse, deploy or rent compute.
+
 ## What Leaves Your Machine
 
 Local orchestration does **not** make a remote LLM request private. When a repository has `external_processing_approved = true` and uses a cloud adapter (`openai`, `openrouter`, `anthropic`, `gemini`, `opencode_go`, `openai_compatible`), PRKit sends:

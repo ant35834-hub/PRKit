@@ -5,7 +5,7 @@ backend-path = ["_build"]
 
 [project]
 name = "prkit"
-version = "0.1.0"
+version = "0.2.0a1"
 description = "Independent AI peer review for AI-assisted development, with optional sandboxed patch validation and self-hosted runner orchestration."
 readme = "README.md"
 license = {text = "Apache-2.0"}
