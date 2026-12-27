@@ -1,0 +1,5 @@
+{
+  "request": "Combine my daily readings into a CSV and show the average. Keep everything on this laptop.",
+  "answer": "Keep every day. Ignore blanks when averaging. Count zero.",
+  "mean": 6
+}
